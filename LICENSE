@@ -1,0 +1,47 @@
+MIT License
+
+Copyright (c) 2026 the radeon.chip authors
+Portions Copyright (c) 2026 Richard Gibbs (Picasso96 BoardInfo layout,
+PCIGraphics.card hook and library frame, first published in virtiogpu.chip)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-------------------------------------------------------------------------------
+Third-party code
+-------------------------------------------------------------------------------
+
+Unless a file states otherwise (see its SPDX-License-Identifier line), it is
+covered by the MIT License above.  The following keep their original
+copyright notices, all under the MIT License:
+
+  third_party/atom/      Linux AtomBIOS interpreter and tables
+                         (AMD 2006-2013, Red Hat 2008), see its README.md
+  src/radeon/radeon_kms.c, src/radeon/radeon_ids.c and the register
+  definitions in src/radeon/ and src/rchip/
+                         ported from the Linux radeon / amdgpu drivers
+                         (drivers/gpu/drm/radeon, drivers/gpu/drm/amd)
+  third_party/radeon/    Linux radeon headers sid.h, si_blit_shaders.h
+                         (AMD 2011), see its README.md
+
+Not under the MIT License:
+
+  firmware/radeon/*.bin  AMD graphics microcode from linux-firmware,
+                         unmodified; redistributable in binary form under
+                         the terms in firmware/radeon/LICENSE.radeon.
+                         radeon.chip contains these files as they are.

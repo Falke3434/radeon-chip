@@ -1,0 +1,53 @@
+build/
+tests/test_gpu
+*.chip
+*.chip.debug
+
+# Reference binaries kept locally for disassembly/comparison
+*.card
+*.asm
+RadeonHD.chip
+siliconmotion502.chip
+sm502.chip
+temp/
+
+# IDE / editor local state
+.claude/
+.clangd
+
+# Editor / assistant configuration files -- local only
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+GEMINI.md
+.cursorrules
+.cursor/
+.windsurfrules
+.aider*
+.github/copilot-instructions.md
+
+# Local planning documents
+PLAN.md
+docs/PLAN.md
+docs/PHASE*_PLAN.md
+
+# Local research notes and spec excerpts
+docs/chipdriver_research.md
+docs/pcigraphics_card_analysis.md
+docs/siliconmotion502_chip_analysis.md
+docs/aos4_boardinfo_offsets.md
+
+# Local scratch files (only the README is tracked)
+tmp_re/*
+!tmp_re/README.md
+
+# Proprietary AmigaOS icons -- never commit
+*.info
+
+# Build results of radeon_probe_os4_build.sh and release archives
+dist/
+*.zip
+
+# Python cache of the DPM generator
+__pycache__/
+*.pyc
