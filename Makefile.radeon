@@ -89,6 +89,8 @@ RCHIP_SRC   = src/rchip/rchip_lib.c \
               src/rchip/rchip_cursor.c \
               src/rchip/rchip_gfx.c \
               src/rchip/rchip_dpm.c \
+              src/rchip/rchip_irq.c \
+              src/rchip/rchip_bridge.c \
               src/radeon/radeon_si_gfx.c \
               src/radeon/radeon_si_gart.c \
               src/radeon/radeon_klibc.c \

@@ -50,6 +50,9 @@ BOOL radeon_kms_set_mode(struct RadeonState *rs, const struct radeon_mode *m)
 { (void)rs; (void)m; return FALSE; }
 int radeon_kms_get_edid(const uint8 **edid) { if (edid) *edid = NULL; return 0; }
 BOOL radeon_kms_mode_valid(const struct radeon_mode *m) { (void)m; return FALSE; }
+BOOL radeon_kms_dpms(struct RadeonState *rs, BOOL on) { (void)rs; (void)on; return FALSE; }
+BOOL radeon_kms_active(void) { return FALSE; }
+BOOL radeon_kms_hpd_check(struct RadeonState *rs) { (void)rs; return FALSE; }
 uint32 radeon_kms_max_clock(void) { return 0; }
 
 #else /* RADEON_HAVE_ATOM */
@@ -2341,6 +2344,32 @@ static BOOL probe_connector(int ci)
     return TRUE;
 }
 
+/* maximum clock for the output in use (radeon_dvi_mode_valid,
+ * radeon_dp_mode_valid_helper, VGA: max_pixel_clock) -- 0.61: own
+ * function, also used when the runtime check changes the output */
+static void set_max_clock(void)
+{
+    struct kms_connector *c = cur_con();
+    if (!K.digital) {
+        K.max_clock = K.max_pixel_clock * 10;
+    } else if (get_encoder_mode() == ATOM_ENCODER_MODE_DP) {
+        uint32 lanes = K.dpcd[DP_MAX_LANE_COUNT] & DP_MAX_LANE_COUNT_MASK;
+        uint32 rate = (K.dpcd[DP_MAX_LINK_RATE] >= 0x14 && dp12_capable() && K.dpcd[0] >= 0x12)
+                    ? 540000 : (K.dpcd[DP_MAX_LINK_RATE] >= 0x0a ? 270000 : 162000);
+        K.max_clock = lanes * rate * 8 / 24;
+        if (K.max_clock > 340000 && !(dp12_capable() && K.dpcd[0] >= 0x12))
+            K.max_clock = 340000;
+    } else if (c->obj_id == CONNECTOR_OBJECT_ID_DUAL_LINK_DVI_I ||
+               c->obj_id == CONNECTOR_OBJECT_ID_DUAL_LINK_DVI_D ||
+               c->obj_id == CONNECTOR_OBJECT_ID_HDMI_TYPE_B) {
+        K.max_clock = 330000;
+    } else if (IS_DCE6 && K.is_hdmi) {
+        K.max_clock = 340000;
+    } else {
+        K.max_clock = 165000;
+    }
+}
+
 /* ---------------------------------------------------------------------
  * Public
  * --------------------------------------------------------------------- */
@@ -2392,27 +2421,7 @@ BOOL radeon_kms_init(struct RadeonState *rs, int crtc)
     }
 
     struct kms_connector *c = cur_con();
-    /* maximum clock for this output (radeon_dvi_mode_valid,
-     * radeon_dp_mode_valid_helper, VGA: max_pixel_clock) */
-    if (!K.digital) {
-        K.max_clock = K.max_pixel_clock * 10;
-    } else if (get_encoder_mode() == ATOM_ENCODER_MODE_DP) {
-        uint32 lanes = K.dpcd[DP_MAX_LANE_COUNT] & DP_MAX_LANE_COUNT_MASK;
-        uint32 rate = (K.dpcd[DP_MAX_LINK_RATE] >= 0x14 && dp12_capable() && K.dpcd[0] >= 0x12)
-                    ? 540000 : (K.dpcd[DP_MAX_LINK_RATE] >= 0x0a ? 270000 : 162000);
-        K.max_clock = lanes * rate * 8 / 24;
-        if (K.max_clock > 340000 && !(dp12_capable() && K.dpcd[0] >= 0x12))
-            K.max_clock = 340000;
-    } else if (c->obj_id == CONNECTOR_OBJECT_ID_DUAL_LINK_DVI_I ||
-               c->obj_id == CONNECTOR_OBJECT_ID_DUAL_LINK_DVI_D ||
-               c->obj_id == CONNECTOR_OBJECT_ID_HDMI_TYPE_B) {
-        K.max_clock = 330000;
-    } else if (IS_DCE6 && K.is_hdmi) {
-        K.max_clock = 340000;
-    } else {
-        K.max_clock = 165000;
-    }
-
+    set_max_clock();
     build_modes();
     DRAD("kms: output %s via encoder 0x%04x (%s%s), %d EDID block(s), max %lu kHz, %d modes",
          kc_name[c->type], cur_enc()->enc_enum, K.digital ? "digital" : "analog",
@@ -2547,6 +2556,120 @@ BOOL radeon_kms_set_mode(struct RadeonState *rs, const struct radeon_mode *m)
         return FALSE;
     }
     DRAD("kms: %ux%u set", m->hdisplay, m->vdisplay);
+    return TRUE;
+}
+
+
+/* 0.61: DPMS (Picasso96 SetDPMSLevel) as the DRM helper does it for the
+ * legacy radeon driver: lower power = encoders first, then the CRTC
+ * (atombios_crtc_dpms, radeon_atom_encoder_dpms); on = CRTC first, then
+ * the encoder.  Standby, suspend and off are the same for both
+ * (DRM_MODE_DPMS_STANDBY/SUSPEND/OFF).  Before the first mode set of this
+ * driver the encoder has not been set up by it (the firmware mode runs):
+ * then only the CRTC is switched, which stops the sync signals too. */
+BOOL radeon_kms_dpms(struct RadeonState *rs, BOOL on)
+{
+    if (!K.ok || rs != K.rs)
+        return FALSE;
+    g_atom_failed = FALSE;
+    if (on) {
+        crtc_dpms(TRUE);
+        if (K.hw_inited)
+            encoder_dpms(TRUE);
+    } else {
+        if (K.hw_inited)
+            encoder_dpms(FALSE);
+        crtc_dpms(FALSE);
+    }
+    DRAD("kms: DPMS %s (CRTC%d%s)%s", on ? "on" : "off", K.crtc_id,
+         K.hw_inited ? " and encoder" : " only, firmware mode",
+         g_atom_failed ? " -- an ATOM table failed" : "");
+    return !g_atom_failed;
+}
+
+/* this driver has set a mode (encoder and PLL are its own) */
+BOOL radeon_kms_active(void)
+{
+    return K.ok && K.hw_inited;
+}
+
+/* 0.61: monitor check at a mode switch, as RadeonHD.chip rhdHPDCheck
+ * ("HPD Check detected a monitor ..."): when the hot-plug pin of the
+ * output in use no longer senses a monitor and another connector's pin
+ * does, that connector is probed (DDC/AUX, as at the start) and becomes
+ * the output.  Linux does the same on the hot-plug interrupt
+ * (radeon_hotplug_work_func -> connector detect).  Analog outputs and
+ * outputs without a hot-plug pin (VGA) are left alone.  TRUE: the output changed, the next
+ * mode set goes to the new one. */
+BOOL radeon_kms_hpd_check(struct RadeonState *rs)
+{
+    static __typeof__(K) old;
+    static int logged_ci = -1;
+    struct kms_connector *c;
+    int i, found = -1;
+
+    if (!K.ok || rs != K.rs)
+        return FALSE;
+    c = cur_con();
+    /* analog output in use (VGA, DVI-I with an analog monitor): the
+     * hot-plug pin says nothing there (Linux detects analog by DDC) */
+    if (!K.digital || c->hpd == HPD_NONE || hpd_sense(c->hpd)) {
+        logged_ci = -1;
+        return FALSE;
+    }
+    for (i = 0; i < K.n_con; i++)
+        if (i != K.ci && K.con[i].hpd != HPD_NONE && hpd_sense(K.con[i].hpd))
+            break;
+    if (i >= K.n_con) {
+        if (logged_ci != K.ci)
+            DRAD("kms: hot-plug check: no monitor sensed on %s (hpd %d), none on another output -- unchanged",
+                 kc_name[c->type], c->hpd);
+        logged_ci = K.ci;
+        return FALSE;
+    }
+
+    old = K;
+    for (i = 0; i < K.n_con && found < 0; i++) {
+        if (i == old.ci || K.con[i].hpd == HPD_NONE || !hpd_sense(K.con[i].hpd))
+            continue;
+        if (probe_connector(i))
+            found = i;
+        else
+            K = old;                    /* a failed probe changes the state: back */
+    }
+    if (found < 0) {
+        K = old;
+        DRAD("kms: hot-plug check: a pin senses a monitor, but it did not answer on DDC/AUX -- unchanged");
+        logged_ci = K.ci;
+        return FALSE;
+    }
+
+    /* the old output off with its own state (encoder disable), then the new one */
+    {
+        static __typeof__(K) neu;       /* static: K is several KB, the caller's stack may be small */
+        neu = K;
+        K = old;
+        g_atom_failed = FALSE;
+        if (K.hw_inited)
+            encoder_dpms(FALSE);
+        cur_enc()->dig_encoder = -1;
+        neu.enc[old.ei] = K.enc[old.ei];
+        K = neu;
+    }
+    set_max_clock();
+    /* the new transmitter has not been initialised (radeon_atom_encoder_init
+     * runs once for every DIG encoder in Linux; here for the one in use) */
+    if (K.hw_inited && enc_is_dig(cur_enc())) {
+        cur_enc()->dig_encoder = 0;
+        dig_transmitter_setup(ATOM_TRANSMITTER_ACTION_INIT, 0, 0);
+        cur_enc()->dig_encoder = -1;
+    }
+    c = cur_con();
+    DRAD("kms: hot-plug check: monitor on %s (connector %d) is gone, now %s (connector %d, encoder 0x%04x, %s%s), max %lu kHz",
+         kc_name[old.con[old.ci].type], old.ci, kc_name[c->type], K.ci, cur_enc()->enc_enum,
+         K.digital ? "digital" : "analog", K.is_hdmi ? ", HDMI monitor" : "",
+         (unsigned long)K.max_clock);
+    logged_ci = -1;
     return TRUE;
 }
 

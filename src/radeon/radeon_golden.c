@@ -8,9 +8,13 @@
  * Rule (amdgpu_device_program_register_sequence): mask 0xFFFFFFFF writes
  * the value, otherwise read, clear the mask bits, or in the value.
  *
- * apply = 1: graphics block (CB, DB, PA, SPI, SQ, SX, TA, TCP, VGT): radeon.chip
- * writes the entry (radeon_golden_apply_gfx).  apply = 0: display, memory
- * controller, VM, clock: only compared (radeon_probe --regs), never written.
+ * 0.61: radeon.chip writes every entry at the start, before DPM, the memory
+ * controller and the engines, as Linux si_init_golden_registers() does
+ * (radeon_golden_apply_all).  apply = 1 marks the graphics block (CB, DB,
+ * PA, SPI, SQ, SX, TA, TCP, VGT): those entries are written once more in
+ * si_gpu_init (radeon_golden_apply_gfx), after the engine setup.  Up to 0.60
+ * the apply = 0 entries (display, memory controller, VM, clock, audio) were
+ * only compared (radeon_probe --regs), never written.
  * The clock-gating tables (*_mgcg_cgcg_init) and the power-gating table are
  * not included: they depend on GRBM_GFX_INDEX.
  *
@@ -40,8 +44,8 @@ static const struct radeon_golden tahiti_golden[] = {
     { 0x08B10, 0x0000FF0F, 0x00000000, 0, "PA_SC_LINE_STIPPLE_STATE" },
     { 0x28A4C, 0x07FFFFFF, 0x4E000000, 1, "PA_SC_MODE_CNTL_1" },
     { 0x28350, 0x3F3F3FFF, 0x2A00126A, 0, "PA_SC_RASTER_CONFIG" },
-    { 0x00030, 0xFFFFFFFF, 0x00000040, 0, "?" },
-    { 0x00034, 0x00000040, 0x00004040, 0, "?" },
+    { 0x00030, 0xFFFFFFFF, 0x00000040, 0, "PCIE_INDEX (index, changes)" },
+    { 0x00034, 0x00000040, 0x00004040, 0, "PCIE_DATA (of the index)" },
     { 0x09100, 0x07FFFFFF, 0x03000000, 1, "SPI_CONFIG_CNTL" },
     { 0x08E88, 0x01FF1F3F, 0x00000000, 1, "SQ_DED_CNT" },
     { 0x08E84, 0x01FF1F3F, 0x00000000, 1, "SQ_SEC_CNT" },
@@ -80,8 +84,8 @@ static const struct radeon_golden pitcairn_golden[] = {
     { 0x08B10, 0x0000FF0F, 0x00000000, 0, "PA_SC_LINE_STIPPLE_STATE" },
     { 0x28A4C, 0x07FFFFFF, 0x4E000000, 1, "PA_SC_MODE_CNTL_1" },
     { 0x28350, 0x3F3F3FFF, 0x2A00126A, 0, "PA_SC_RASTER_CONFIG" },
-    { 0x00030, 0xFFFFFFFF, 0x00000040, 0, "?" },
-    { 0x00034, 0x00000040, 0x00004040, 0, "?" },
+    { 0x00030, 0xFFFFFFFF, 0x00000040, 0, "PCIE_INDEX (index, changes)" },
+    { 0x00034, 0x00000040, 0x00004040, 0, "PCIE_DATA (of the index)" },
     { 0x09100, 0x07FFFFFF, 0x03000000, 1, "SPI_CONFIG_CNTL" },
     { 0x09060, 0x0000007F, 0x00000020, 1, "SX_DEBUG_1" },
     { 0x09508, 0x00010000, 0x00010000, 1, "TA_CNTL_AUX" },
@@ -115,8 +119,8 @@ static const struct radeon_golden verde_golden[] = {
     { 0x08B10, 0x0000FF0F, 0x00000000, 0, "PA_SC_LINE_STIPPLE_STATE" },
     { 0x28A4C, 0x07FFFFFF, 0x4E000000, 1, "PA_SC_MODE_CNTL_1" },
     { 0x28350, 0x3F3F3FFF, 0x0000124A, 0, "PA_SC_RASTER_CONFIG" },
-    { 0x00030, 0xFFFFFFFF, 0x00000040, 0, "?" },
-    { 0x00034, 0x00000040, 0x00004040, 0, "?" },
+    { 0x00030, 0xFFFFFFFF, 0x00000040, 0, "PCIE_INDEX (index, changes)" },
+    { 0x00034, 0x00000040, 0x00004040, 0, "PCIE_DATA (of the index)" },
     { 0x09100, 0x07FFFFFF, 0x03000000, 1, "SPI_CONFIG_CNTL" },
     { 0x08E88, 0x01FF1F3F, 0x00000000, 1, "SQ_DED_CNT" },
     { 0x08E84, 0x01FF1F3F, 0x00000000, 1, "SQ_SEC_CNT" },
@@ -152,8 +156,8 @@ static const struct radeon_golden oland_golden[] = {
     { 0x08B10, 0x0000FF0F, 0x00000000, 0, "PA_SC_LINE_STIPPLE_STATE" },
     { 0x28A4C, 0x07FFFFFF, 0x4E000000, 1, "PA_SC_MODE_CNTL_1" },
     { 0x28350, 0x3F3F3FFF, 0x00000082, 0, "PA_SC_RASTER_CONFIG" },
-    { 0x00030, 0xFFFFFFFF, 0x00000040, 0, "?" },
-    { 0x00034, 0x00000040, 0x00004040, 0, "?" },
+    { 0x00030, 0xFFFFFFFF, 0x00000040, 0, "PCIE_INDEX (index, changes)" },
+    { 0x00034, 0x00000040, 0x00004040, 0, "PCIE_DATA (of the index)" },
     { 0x09100, 0x07FFFFFF, 0x03000000, 1, "SPI_CONFIG_CNTL" },
     { 0x09060, 0x0000007F, 0x00000020, 1, "SX_DEBUG_1" },
     { 0x09508, 0x00010000, 0x00010000, 1, "TA_CNTL_AUX" },
@@ -189,8 +193,8 @@ static const struct radeon_golden hainan_golden[] = {
     { 0x08B10, 0x0000FF0F, 0x00000000, 0, "PA_SC_LINE_STIPPLE_STATE" },
     { 0x28A4C, 0x07FFFFFF, 0x4E000000, 1, "PA_SC_MODE_CNTL_1" },
     { 0x28350, 0x3F3F3FFF, 0x00000000, 0, "PA_SC_RASTER_CONFIG" },
-    { 0x00030, 0xFFFFFFFF, 0x00000040, 0, "?" },
-    { 0x00034, 0x00000040, 0x00004040, 0, "?" },
+    { 0x00030, 0xFFFFFFFF, 0x00000040, 0, "PCIE_INDEX (index, changes)" },
+    { 0x00034, 0x00000040, 0x00004040, 0, "PCIE_DATA (of the index)" },
     { 0x09100, 0x03E00000, 0x03600000, 1, "SPI_CONFIG_CNTL" },
     { 0x09060, 0x0000007F, 0x00000020, 1, "SX_DEBUG_1" },
     { 0x09508, 0x00010000, 0x00010000, 1, "TA_CNTL_AUX" },
@@ -228,6 +232,19 @@ static uint32 golden_result(const struct radeon_golden *g, uint32 now)
     return g->mask == 0xFFFFFFFFu ? g->val : ((now & ~g->mask) | g->val);
 }
 
+/* 0.61: every entry, in table order (Linux si_init_golden_registers ->
+ * amdgpu_device_program_register_sequence).  Returns how many. */
+unsigned radeon_golden_apply_all(struct RadeonState *rs)
+{
+    unsigned n, i;
+    const struct radeon_golden *g = radeon_golden_table(rs->chip, &n);
+    if (!g)
+        return 0;
+    for (i = 0; i < n; i++)
+        rad_wreg32(rs, g[i].reg, golden_result(&g[i], rad_rreg32(rs, g[i].reg)));
+    return n;
+}
+
 /* Write the graphics-block entries (radeon.chip).  Returns how many. */
 unsigned radeon_golden_apply_gfx(struct RadeonState *rs)
 {
@@ -253,12 +270,15 @@ void radeon_golden_report(struct RadeonState *rs)
         return;
     }
     DRAD("regs: Linux golden registers for %s, compared bit by bit under the mask "
-         "(G = graphics block, radeon.chip writes it; - = not written by this step: display, memory, VM, or set by si_gpu_init itself):",
+         "(radeon.chip 0.61 writes all at start; G = graphics block, written again in si_gpu_init; values set by si_gpu_init itself may differ):",
          radeon_chip_name(rs->chip));
     for (i = 0; i < n; i++) {
         uint32 now = rad_rreg32(rs, g[i].reg);
         uint32 want = golden_result(&g[i], now);      /* what Linux leaves in the register */
-        uint32 bits = g[i].mask == 0xFFFFFFFFu ? 0xFFFFFFFFu : g[i].mask | g[i].val;
+        /* 0.61: only the bits under the mask -- Linux ORs the value in
+         * unmasked, but bits a register does not have (VM_PRT_APERTURE0:
+         * 28 bits, value 0xFFFFFFFF) read back as 0 under Linux too */
+        uint32 bits = g[i].mask;
         int ok = ((now ^ want) & bits) == 0;
         DRAD("regs: %c 0x%05lX %-28s now 0x%08lX  Linux 0x%08lX (mask 0x%08lX)  %s",
              g[i].apply ? 'G' : '-', (unsigned long)g[i].reg, g[i].name,

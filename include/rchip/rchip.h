@@ -35,7 +35,7 @@
  * the major number, lib_Revision the minor one. */
 #define RCHIP_VER_MAJOR  0
 #define RCHIP_VER_MINOR  60
-#define RCHIP_VERSION    "0.60f"
+#define RCHIP_VERSION    "0.61"
 
 /* Board type for BoardInfo->BoardType: a value outside Hyperion's
  * reserved range; display only. */
@@ -190,6 +190,18 @@ struct RChip {
     /* rchip_cursor.c */
     BOOL                 cursor_ok, cursor_on;
     UBYTE                cursor_rgb[3][3];
+
+    /* 0.61 */
+    struct radeon_mode   hw_mode;       /* the timing set by the last mode set (hw_mode_ok) */
+    BOOL                 hw_mode_ok;
+    uint32               gfx_resets;    /* GPU resets after a hang (rchip_gfx.c) */
+    BOOL                 irq;           /* VBlank interrupt running (rchip_irq.c) */
+    BOOL                 irq_server;    /* bi->HardInterrupt added with AddIntServer */
+    ULONG                irq_num;       /* PCIDevice->MapInterrupt() */
+    uint32               irq_rptr;      /* IH ring read pointer (bytes) */
+    volatile uint32      irq_vblanks;   /* VBlank interrupts seen on our CRTC */
+    volatile uint32      irq_calls;     /* calls of the interrupt server */
+    BOOL                 irq_vbl_on;    /* VBlank source enabled (SetInterrupt) */
 };
 
 /* Timing the firmware left on a CRTC, in Picasso96 ModeInfo terms. */
@@ -255,6 +267,8 @@ void   rchip_mode_switch(struct RChip *rc, struct ModeInfo *mi);
 #define RCHIP_RES_GFX_SHADER 0x014000   /* 3D engine shaders, up to 16 KB (0.58: 8 KB used) */
 #define RCHIP_RES_GFX_TEST   0x018000   /* 3D engine self-test, 2 KB */
 #define RCHIP_GFX_FENCE      0x0fc0     /* in the test area */
+#define RCHIP_RES_IH_RING    0x030000   /* 0.61: interrupt (IH) ring, 64 KB */
+#define RCHIP_IH_RING_BYTES  0x10000
 #define RCHIP_RES_STAGING    0x040000   /* templates/patterns for the 3D engine */
 #define RCHIP_STAGING_BYTES  0x0C0000
 #define RCHIP_RES_SCRATCH    0x100000
@@ -266,6 +280,21 @@ void   rchip_mode_switch(struct RChip *rc, struct ModeInfo *mi);
 /* rchip_gfx.c: graphics engine (CP) */
 void   rchip_gfx_init(struct RChip *rc);
 void   rchip_gfx_2d_init(struct RChip *rc);
+/* 0.61: GPU reset after a hang; the caller holds accel_mutex */
+void   rchip_gfx_reset_locked(struct RChip *rc);
+/* rchip_accel.c (0.61): the DMA engine started again (after a GPU reset) */
+void   rchip_accel_dma_restart(struct RChip *rc);
+/* rchip_scanout.c (0.61): picture back after the reset (Linux mc_resume +
+ * mode set); crtc_ctl / blank_ctl as read before the reset */
+void   rchip_display_after_reset(struct RChip *rc, uint32 crtc_ctl, uint32 blank_ctl, BOOL dc_reset);
+/* 0.61 DPMS (rchip_scanout.c) and runtime monitor check */
+void   rchip_dpms(struct RChip *rc, ULONG level);
+/* rchip_irq.c (0.61): VBlank interrupt through the IH ring */
+void   rchip_irq_init(struct RChip *rc, struct BoardInfo *bi);
+BOOL   rchip_irq_set(struct RChip *rc, BOOL enable);
+void   rchip_irq_resume(struct RChip *rc);
+/* rchip_bridge.c (0.61): blind prefetch on a PLX PEX 8111/8112 above the card */
+void   rchip_bridge_prefetch(struct RChip *rc);
 
 /* rchip_gart.c */
 void   rchip_gart_init(struct RChip *rc);
@@ -300,6 +329,7 @@ uint64 rchip_cursor_gpu(struct RChip *rc);
 BOOL   rchip_dpm_init(struct RChip *rc);       /* where the clocks were raised statically */
 void   rchip_dpm_late(struct RChip *rc);       /* end of init, before the first mode set */
 volatile uint32 *rchip_info_force_req(void); /* 0.60f: rchip_info.c */
+void   rchip_rm_set_vram(BOOL on);           /* 0.60h: rchip_rm.c, test switch ENV radeon.chip/rm_vram */
 void   rchip_dpm_display(struct RChip *rc, const struct radeon_mode *m);   /* after a mode set */
 void   rchip_dpm_info(struct RChip *rc);       /* DPM tables into the info block */
 

@@ -71,6 +71,7 @@ int  radeon_ucode_validate(const struct firmware *fw);
 int  radeon_si_rlc_init_lx(struct radeon_device *rdev, volatile u32 *sr_cpu, u64 sr_gpu,
 			   volatile u32 *cs_cpu, u64 cs_gpu, u32 room_bytes);
 int  radeon_si_rlc_resume_lx(struct radeon_device *rdev);
+void radeon_si_reset_prep_lx(struct radeon_device *rdev);
 bool r600_gui_idle(struct radeon_device *rdev);
 
 static struct radeon_device g_rdev;
@@ -455,8 +456,9 @@ BOOL radeon_dpm_si_init(struct RadeonState *rs, void (*idle)(void *ctx), void *c
 		 (unsigned long)rdev->clock.current_dispclk / 100);
 
 	/* the thermal alert Linux enables in si_dpm_late_enable reaches the CPU
-	 * only through the interrupt ring, which radeon.chip never turns on */
-	DRM_INFO("interrupt ring: IH_RB_CNTL 0x%08lx, IH_CNTL 0x%08lx (radeon.chip leaves it off)\n",
+	 * only through the interrupt ring; 0.61: radeon.chip turns the ring on
+	 * later (rchip_irq.c) for the VBlank source only */
+	DRM_INFO("interrupt ring: IH_RB_CNTL 0x%08lx, IH_CNTL 0x%08lx (state before radeon.chip; it is set up later for VBlank only)\n",
 		 (unsigned long)RREG32(IH_RB_CNTL), (unsigned long)RREG32(IH_CNTL));
 
 	rdev->pm.pm_method = PM_METHOD_DPM;
@@ -606,6 +608,18 @@ BOOL radeon_dpm_si_rlc(struct RadeonState *rs, volatile uint32 *buf_cpu, uint64 
 		 (unsigned long)rdev->cg_flags, (unsigned long)rdev->pg_flags,
 		 (unsigned long)rdev->rlc.clear_state_size, (unsigned long)RREG32(RLC_CGCG_CGLS_CTRL));
 	return TRUE;
+}
+
+/* 0.61: GPU reset (rchip_gfx.c): Linux si_gpu_soft_reset() starts with
+ * si_fini_pg, si_fini_cg and si_rlc_stop on the device the RLC was started
+ * with.  Nothing to do when the RLC never ran. */
+void radeon_dpm_si_reset_prep(struct RadeonState *rs)
+{
+	struct radeon_device *rdev = &g_rdev;
+
+	if (rdev->rs != rs || !rdev->rlc_fw)
+		return;
+	radeon_si_reset_prep_lx(rdev);
 }
 
 BOOL radeon_dpm_si_force(struct RadeonState *rs, uint32 level)

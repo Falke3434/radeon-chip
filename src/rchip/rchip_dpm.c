@@ -32,6 +32,27 @@
 #include <dos/dostags.h>
 #include <proto/dos.h>
 
+/* "1920x1080" or "no display" (0.61: DPMS off) -- no sprintf in the chip */
+static const char *dpm_mode_name(const struct radeon_mode *m)
+{
+    static char buf[24];
+    char *p = buf;
+    unsigned long v[2];
+    if (!m)
+        return "no display";
+    v[0] = m->hdisplay;
+    v[1] = m->vdisplay;
+    for (int k = 0; k < 2; k++) {
+        char tmp[12];
+        int n = 0;
+        do { tmp[n++] = (char)('0' + v[k] % 10); v[k] /= 10; } while (v[k] && n < 11);
+        while (n) *p++ = tmp[--n];
+        if (k == 0) *p++ = 'x';
+    }
+    *p = 0;
+    return buf;
+}
+
 static void monitor_start(struct RChip *rc);
 
 static void dpm_idle(void *ctx)
@@ -78,12 +99,9 @@ BOOL rchip_dpm_init(struct RChip *rc)
     rs->clk_sclk_khz = 0;
     if (radeon_atom_ref_clock(rs, &ref))
         rs->clk.ref_khz = ref;
-    /* Linux si_init_golden_registers() runs before radeon_pm_init(); the
-     * graphics-block entries follow in rchip_gfx_init(), this is the
-     * memory-controller one the static path wrote here as well */
-    if (radeon_golden_apply_reg(rs, 0x2ae4))
-        DCHIP("dpm: MC_SEQ_PMG_PG_HWCNTL golden value written (0x%08lx)",
-              (unsigned long)rad_rreg32(rs, 0x2ae4));
+    /* Linux si_init_golden_registers() runs before radeon_pm_init(): 0.61
+     * writes the whole table just before this (rchip_init.c), including
+     * MC_SEQ_PMG_PG_HWCNTL, which 0.54..0.60 wrote here on its own */
     DCHIP("dpm: starting Linux SI DPM (si_dpm_init, si_dpm_setup_asic, si_dpm_enable)");
     if (!radeon_dpm_si_init(rs, dpm_idle, rc)) {
         DCHIP("dpm: not started -- clocks are set statically as before");
@@ -176,9 +194,9 @@ void rchip_dpm_display(struct RChip *rc, const struct radeon_mode *m)
         return;
     }
     dpm_clk_info(rc);
-    DCHIP("dpm: %lux%lu: state class 0x%04lx, %lu level(s), now level %lu (engine %lu MHz, memory %lu MHz), "
+    DCHIP("dpm: %s: state class 0x%04lx, %lu level(s), now level %lu (engine %lu MHz, memory %lu MHz), "
           "%ld C, fan %s",
-          m ? (unsigned long)m->hdisplay : 0UL, m ? (unsigned long)m->vdisplay : 0UL,
+          dpm_mode_name(m),
           (unsigned long)st.ps_class, (unsigned long)st.n_levels,
           (unsigned long)radeon_dpm_si_current_level(rs),
           (unsigned long)radeon_dpm_si_current_sclk(rs) / 1000,
@@ -255,6 +273,15 @@ static void env_main(void)
                     DCHIP("dpm: ENV:radeon.chip/dpm_level = %s", v);
                 } else
                     DCHIP("dpm: ENV:radeon.chip/dpm_level = \"%s\" not understood (auto, low or high)", v);
+            }
+            /* 0.60h, test switch: off = no mesa.library buffer in card memory */
+            if (IDOS->GetVar("radeon.chip/rm_vram", v, sizeof(v), GVF_GLOBAL_ONLY) > 0) {
+                char c0 = v[0] | 0x20, c1 = v[1] | 0x20;
+                BOOL off = c0 == '0' || c0 == 'n' || (c0 == 'o' && c1 == 'f');
+                rchip_rm_set_vram(!off);
+                DCHIP("rm: ENV:radeon.chip/rm_vram = %s -- mesa.library buffers %s", v,
+                      off ? "only in main memory (GTT), as RadeonHD.chip gives them out"
+                          : "in card memory where the flags ask for it (default)");
             }
             break;
         }

@@ -1702,6 +1702,19 @@ static void si_init_cg(struct radeon_device *rdev)
 	}
 }
 
+/* Linux si.c, line 5651 (0.61: for the GPU reset, si_gpu_soft_reset) */
+static void si_fini_cg(struct radeon_device *rdev)
+{
+	if (rdev->has_uvd) {
+		si_update_cg(rdev, RADEON_CG_BLOCK_UVD, false);
+	}
+	si_update_cg(rdev, (RADEON_CG_BLOCK_GFX |
+			    RADEON_CG_BLOCK_MC |
+			    RADEON_CG_BLOCK_SDMA |
+			    RADEON_CG_BLOCK_BIF |
+			    RADEON_CG_BLOCK_HDP), false);
+}
+
 /* Linux si.c, line 5663 */
 u32 si_get_csb_size(struct radeon_device *rdev)
 {
@@ -1815,6 +1828,15 @@ static void si_init_pg(struct radeon_device *rdev)
 	} else {
 		WREG32(RLC_SAVE_AND_RESTORE_BASE, rdev->rlc.save_restore_gpu_addr >> 8);
 		WREG32(RLC_CLEAR_STATE_RESTORE_BASE, rdev->rlc.clear_state_gpu_addr >> 8);
+	}
+}
+
+/* Linux si.c, line 5776 (0.61: for the GPU reset, si_gpu_soft_reset) */
+static void si_fini_pg(struct radeon_device *rdev)
+{
+	if (rdev->pg_flags) {
+		si_enable_dma_pg(rdev, false);
+		si_enable_gfx_cgpg(rdev, false);
 	}
 }
 
@@ -2215,4 +2237,16 @@ int radeon_si_rlc_init_lx(struct radeon_device *rdev,
 int radeon_si_rlc_resume_lx(struct radeon_device *rdev)
 {
 	return si_rlc_resume(rdev);
+}
+
+/* radeon.chip 0.61: the start of Linux si_gpu_soft_reset() -- power and
+ * clock gating off, RLC stopped -- before the engines are reset. */
+void radeon_si_reset_prep_lx(struct radeon_device *rdev)
+{
+	/* disable PG/CG */
+	si_fini_pg(rdev);
+	si_fini_cg(rdev);
+
+	/* stop the rlc */
+	si_rlc_stop(rdev);
 }

@@ -62,6 +62,7 @@ BOOL   radeon_dpm_si_init(struct RadeonState *rs, void (*idle)(void *ctx), void 
  * save/restore and clear-state blocks.  THIS WRITES TO THE GPU. */
 BOOL   radeon_dpm_si_rlc(struct RadeonState *rs, volatile uint32 *buf_cpu, uint64 buf_gpu,
                          uint32 buf_bytes, uint32 se, uint32 sh_per_se, uint32 cu_per_sh);
+void   radeon_dpm_si_reset_prep(struct RadeonState *rs); /* 0.61: PG/CG off, RLC stop (GPU reset) */
 void   radeon_dpm_si_late(struct RadeonState *rs);     /* end of modeset init, before any mode set */
 void   radeon_dpm_si_display(struct RadeonState *rs, int crtc, const struct radeon_mode *m);
 /* Linux sysfs power_dpm_force_performance_level: 0 auto, 1 high, 2 low */

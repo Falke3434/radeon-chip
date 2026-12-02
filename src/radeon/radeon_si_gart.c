@@ -43,6 +43,7 @@ static struct {
     uint32           pages;
     uint64           start;         /* GPU (MC) address of GART page 0 */
     uint64           dummy;         /* where unmapped pages point */
+    uint64           table_gpu;     /* 0.61: for radeon_si_gart_reprogram */
     uint32           save[12];
 } G;
 
@@ -79,6 +80,35 @@ void radeon_si_gart_flush(const struct RadeonState *rs)
     (void)rad_rreg32(rs, VM_INVALIDATE_REQUEST);
 }
 
+/* The registers of gmc_v6_0_mc_program / gmc_v6_0_gart_enable */
+static void gart_regs(const struct RadeonState *rs, uint64 vram_start, uint64 vram_end,
+                      uint64 start, uint64 end, uint64 table_gpu, uint64 dummy_gpu)
+{
+    /* gmc_v6_0_mc_program: system aperture = VRAM (untranslated) */
+    rad_wreg32(rs, MC_VM_SYSTEM_APERTURE_LOW_ADDR, (uint32)(vram_start >> 12));
+    rad_wreg32(rs, MC_VM_SYSTEM_APERTURE_HIGH_ADDR, (uint32)(vram_end >> 12));
+    rad_wreg32(rs, MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR, (uint32)(dummy_gpu >> 12));
+    /* gmc_v6_0_gart_enable */
+    rad_wreg32(rs, VM_L2_CNTL, (1u << 0) | (1u << 1) | (1u << 9) | (1u << 10) |
+                               (7u << 15) | (1u << 19));
+    rad_wreg32(rs, VM_L2_CNTL2, (1u << 0) | (1u << 1));
+    rad_wreg32(rs, VM_L2_CNTL3, (1u << 20) | (4u << 0) | (4u << 15));
+    rad_wreg32(rs, VM_CONTEXT0_PAGE_TABLE_START_ADDR, (uint32)(start >> 12));
+    rad_wreg32(rs, VM_CONTEXT0_PAGE_TABLE_END_ADDR, (uint32)(end >> 12));
+    rad_wreg32(rs, VM_CONTEXT0_PAGE_TABLE_BASE_ADDR, (uint32)(table_gpu >> 12));
+    rad_wreg32(rs, VM_CONTEXT0_PROTECTION_FAULT_DEFAULT_ADDR, (uint32)(dummy_gpu >> 12));
+    rad_wreg32(rs, VM_CONTEXT0_CNTL2, 0);
+    rad_wreg32(rs, VM_CONTEXT0_CNTL, (1u << 0) | (0u << 1) | (1u << 4));
+    rad_wreg32(rs, 0x15D4, 0);
+    rad_wreg32(rs, 0x15D8, 0);
+    rad_wreg32(rs, 0x15DC, 0);
+    rad_wreg32(rs, VM_CONTEXT1_CNTL, 0);
+    /* L1 TLB last: from here on addresses outside the system aperture go
+     * through context 0 */
+    rad_wreg32(rs, MC_VM_MX_L1_TLB_CNTL, (0xAu << 7) | (1u << 0) | (1u << 1) |
+                                         (3u << 3) | (1u << 6));
+}
+
 BOOL radeon_si_gart_enable(const struct RadeonState *rs, volatile uint32 *table_cpu,
                            uint64 table_gpu, uint32 pages, uint64 dummy_gpu,
                            uint64 *start_out)
@@ -105,29 +135,8 @@ BOOL radeon_si_gart_enable(const struct RadeonState *rs, volatile uint32 *table_
         put_pte(i, dummy_gpu);
     G.on = TRUE;
 
-    /* gmc_v6_0_mc_program: system aperture = VRAM (untranslated) */
-    rad_wreg32(rs, MC_VM_SYSTEM_APERTURE_LOW_ADDR, (uint32)(vram_start >> 12));
-    rad_wreg32(rs, MC_VM_SYSTEM_APERTURE_HIGH_ADDR, (uint32)(vram_end >> 12));
-    rad_wreg32(rs, MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR, (uint32)(dummy_gpu >> 12));
-    /* gmc_v6_0_gart_enable */
-    rad_wreg32(rs, VM_L2_CNTL, (1u << 0) | (1u << 1) | (1u << 9) | (1u << 10) |
-                               (7u << 15) | (1u << 19));
-    rad_wreg32(rs, VM_L2_CNTL2, (1u << 0) | (1u << 1));
-    rad_wreg32(rs, VM_L2_CNTL3, (1u << 20) | (4u << 0) | (4u << 15));
-    rad_wreg32(rs, VM_CONTEXT0_PAGE_TABLE_START_ADDR, (uint32)(start >> 12));
-    rad_wreg32(rs, VM_CONTEXT0_PAGE_TABLE_END_ADDR, (uint32)(end >> 12));
-    rad_wreg32(rs, VM_CONTEXT0_PAGE_TABLE_BASE_ADDR, (uint32)(table_gpu >> 12));
-    rad_wreg32(rs, VM_CONTEXT0_PROTECTION_FAULT_DEFAULT_ADDR, (uint32)(dummy_gpu >> 12));
-    rad_wreg32(rs, VM_CONTEXT0_CNTL2, 0);
-    rad_wreg32(rs, VM_CONTEXT0_CNTL, (1u << 0) | (0u << 1) | (1u << 4));
-    rad_wreg32(rs, 0x15D4, 0);
-    rad_wreg32(rs, 0x15D8, 0);
-    rad_wreg32(rs, 0x15DC, 0);
-    rad_wreg32(rs, VM_CONTEXT1_CNTL, 0);
-    /* L1 TLB last: from here on addresses outside the system aperture go
-     * through context 0 */
-    rad_wreg32(rs, MC_VM_MX_L1_TLB_CNTL, (0xAu << 7) | (1u << 0) | (1u << 1) |
-                                         (3u << 3) | (1u << 6));
+    G.table_gpu = table_gpu;
+    gart_regs(rs, vram_start, vram_end, start, end, table_gpu, dummy_gpu);
     radeon_si_gart_flush(rs);
     *start_out = start;
     DRAD("gart: on, GPU 0x%02lx%08lx..0x%02lx%08lx (%lu MB), table at GPU 0x%02lx%08lx, "
@@ -184,4 +193,20 @@ void radeon_si_gart_quiesce(const struct RadeonState *rs, uint64 table_gpu)
         rad_wreg32(rs, VM_CONTEXT0_CNTL, 0);
         DRAD("gart: switched off the GART a previous run left on");
     }
+}
+
+/* 0.61: after a GPU reset that included the VM block (SOFT_RESET_VMC):
+ * the registers again, the page table in VRAM is unchanged (Linux
+ * radeon_resume -> si_pcie_gart_enable). */
+void radeon_si_gart_reprogram(const struct RadeonState *rs)
+{
+    if (!G.on)
+        return;
+    uint32 fb = rad_rreg32(rs, 0x2024);               /* MC_VM_FB_LOCATION */
+    uint64 vram_start = (uint64)(fb & 0xFFFF) << 24;
+    uint64 vram_end   = ((uint64)(fb >> 16) << 24) | 0xFFFFFF;
+    gart_regs(rs, vram_start, vram_end, G.start, G.start + (uint64)G.pages * 4096 - 1,
+              G.table_gpu, G.dummy);
+    radeon_si_gart_flush(rs);
+    DRAD("gart: registers written again after the GPU reset");
 }

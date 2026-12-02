@@ -93,3 +93,75 @@ void rchip_gfx_2d_init(struct RChip *rc)
         rchip_rm_init(rc);
     }
 }
+
+/* ---------------------------------------------------------------------
+ * 0.61: GPU reset after a hang, as Linux radeon_gpu_reset() does when a
+ * fence does not come (radeon_fence_wait -> lockup -> radeon_gpu_reset):
+ *   si_asic_reset (soft reset of what is busy, si_gpu_soft_reset with
+ *   evergreen_mc_stop/resume around it), then what si_startup does for
+ *   the parts radeon.chip runs: GART registers (when the VM block was
+ *   reset), si_gpu_init, RLC, CP, ring test, DMA engine, the interrupt
+ *   ring; the fences of the lost work are completed (radeon_fence_driver_
+ *   force_completion) and the mode is set again (drm_helper_resume_force_
+ *   mode).  Not done (Linux radeon_resume -> si_resume): atom_asic_init
+ *   and the power management resume -- the soft reset leaves the SMC and
+ *   the clocks alone.  At most 3 resets per boot; after that 2D drawing
+ *   stays with the DMA engine and the CPU, as before 0.61.
+ * The caller holds accel_mutex.
+ * --------------------------------------------------------------------- */
+#define RST_MAX         3
+#define RESET_DMA_BIT   (1u << 2)
+#define RESET_VMC_BIT   (1u << 9)
+#define RESET_IH_BIT    (1u << 8)
+#define RESET_DC_BIT    (1u << 11)
+
+void rchip_gfx_reset_locked(struct RChip *rc)
+{
+    struct RadeonState *rs = &rc->rs;
+    uint32 mask, left, crtc_ctl = 0, blank_ctl = 0;
+    BOOL ok;
+
+    if (!rc->gfx || !radeon_si_gfx_hung(rs))
+        return;
+    if (rc->gfx_resets >= RST_MAX) {
+        if (rc->gfx_resets == RST_MAX) {
+            DCHIP("gfx: engine hung again -- %u resets done, 2D drawing with the 3D engine stays off",
+                  (unsigned)RST_MAX);
+            rc->gfx_resets++;
+        }
+        return;
+    }
+    rc->gfx_resets++;
+    mask = radeon_si_gfx_reset_check(rs);
+    DCHIP("gfx: engine hung -- GPU reset %lu of %u (Linux radeon_gpu_reset), busy blocks 0x%08lx",
+          (unsigned long)rc->gfx_resets, (unsigned)RST_MAX, (unsigned long)mask);
+    if (rc->crtc >= 0) {
+        uint32 o = radeon_eg_crtc_offset(rc->crtc);
+        crtc_ctl  = rad_rreg32(rs, 0x6e70 + o);         /* CRTC_CONTROL */
+        blank_ctl = rad_rreg32(rs, 0x6e74 + o);         /* CRTC_BLANK_CONTROL */
+    }
+    if (mask)
+        radeon_dpm_si_reset_prep(rs);                   /* PG/CG off, RLC stop */
+    left = radeon_si_gfx_soft_reset(rs, mask);
+    if (left)
+        DCHIP("gfx: still busy after the soft reset: 0x%08lx", (unsigned long)left);
+    if (mask & RESET_VMC_BIT)
+        radeon_si_gart_reprogram(rs);
+    ok = radeon_si_gfx_restart(rs);
+    if (!ok)
+        DCHIP("gfx: graphics engine did not start again after the reset");
+    else {
+        ok = radeon_si_gfx_2d_restart(rs);
+        if (!ok)
+            DCHIP("gfx: 2D state after the reset: the fence did not come");
+    }
+    if (mask & RESET_DMA_BIT)
+        rchip_accel_dma_restart(rc);
+    if (mask & RESET_IH_BIT)
+        rchip_irq_resume(rc);
+    if (mask)
+        rchip_display_after_reset(rc, crtc_ctl, blank_ctl, (mask & RESET_DC_BIT) != 0);
+    rc->gfx2d = ok;
+    DCHIP("gfx: GPU reset %s -- 2D drawing with the 3D engine %s",
+          ok ? "succeeded" : "failed", ok ? "on again" : "stays off");
+}

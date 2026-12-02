@@ -198,6 +198,96 @@ besteht den Selbsttest; möglicherweise werden auch Füllen/Kopieren schneller
 (gleiche Caches/Kanalverteilung). Nicht bewiesen, bis es auf der Karte läuft.
 Alte Einträge 0.34 ff. unverändert.
 
+**0.61 -- Aus dem Vergleich mit RadeonHD 3.7: SrcAlpha, Golden Registers, DPMS, PEX-Brücke, Monitor-Prüfung, GPU-Reset, VBlank-Interrupt.**
+Auf der Karte bestätigt (QEMU, R9 270X): Emotion ohne Streifen, Golden Registers wie Linux
+(Probe: übrige Unterschiede von si_gpu_init, Index-Paar PCIE_INDEX/DATA, 28-Bit-Register),
+VBlank-Interrupt (Selbsttest ok), DPMS (Monitor „kein Signal“, Bild nach Mausbewegung wieder da).
+Nicht ausgelöst: GPU-Reset, Monitor-Wechsel, PEX-Brücke.
+Nachträglich nur Text: DPM-Zeile „no display“ statt „0x0“ bei DPMS aus; Text zum
+Interrupt-Ring beim DPM-Start; Probe vergleicht Golden Registers nur noch unter der Maske
+und nennt 0x30/0x34 PCIE_INDEX/PCIE_DATA.
+- Composite: ohne `COMPTAG_SrcAlpha` ist der Faktor 1.0, auch bei
+  SrcAlphaOverride (RadeonHD 3.7 bei 0x01025BA0 lädt dann 1.0f). Bis 0.60
+  wurde das Override-Flag ohne Tag übergangen, das Alpha-Byte der Quelle
+  entschied (Emotion: flags 0x1D). Beide Stellen (Rechteck, Vertex-Array).
+- Golden Registers: die ganze Tabelle (radeon_golden.c, Linux amdgpu
+  `si_init_golden_registers`) wird am Anfang geschrieben, vor DPM,
+  Speichercontroller-Takt und Engines (`radeon_golden_apply_all`,
+  rchip_init.c), also auch Anzeige, Speichercontroller, VM, Audio. Der
+  Grafikteil wie bisher noch einmal in si_gpu_init. Nicht dabei (wie bisher):
+  die RLC- und Clock-Gating-Tabellen (`*_golden_rlc_registers`,
+  `*_mgcg_cgcg_init`), die Linux in derselben Funktion schreibt.
+- DPMS: `SetDPMSLevel` schaltet die Anzeige wirklich aus/an (Linux
+  DRM-Helfer: aus = Encoder, dann CRTC; an = CRTC, dann Encoder; LUT neu,
+  danach `radeon_pm_compute_clocks` = rchip_dpm_display ohne/mit Modus).
+  Vor dem ersten eigenen Moduswechsel (Firmware-Modus) nur der CRTC.
+- PLX PEX 8111/8112 über der Karte: Blind Prefetch wie RadeonHD
+  (rchip_bridge.c, Konfig 0x48 |= 1, indirektes Register 0x0C; 8111 dazu
+  Prefetch-Größe 1 und Latency 0xFF). Das Löschen der ISA/VGA-Bits der
+  Brücken, das RadeonHD im selben Durchgang macht, ist nicht übernommen.
+- Monitor-Prüfung beim Moduswechsel (RadeonHD rhdHPDCheck): fühlt der
+  Hot-Plug-Pin des benutzten Anschlusses keinen Monitor mehr und ein anderer
+  schon, wird dieser per DDC/AUX geprüft und der Modus dort gesetzt
+  (`radeon_kms_hpd_check`). Anschlüsse ohne HPD (VGA) bleiben unberührt.
+- GPU-Reset bei Hänger (Fence kommt nicht, 500 ms): Linux `si_asic_reset`
+  (nur Soft-Reset, wie Linux mit radeon_hard_reset=0) mit
+  `si_gpu_check_soft_reset`/`si_gpu_soft_reset` und
+  `evergreen_mc_stop`/`_resume`, danach si_gpu_init, RLC, CP, Ringtest,
+  2D-Zustand, alte Fences als erledigt (eine neue Fence vom Engine), DMA-
+  Engine und Interrupt-Ring falls zurückgesetzt, GART-Register falls VM-Block
+  zurückgesetzt, Modus neu gesetzt. Höchstens 3-mal je Start. Nicht wie
+  Linux: kein `atom_asic_init` und kein PM-Resume (si_resume).
+- VBlank-Interrupt (rchip_irq.c): IH-Ring im reservierten VRAM
+  (0x030000, 64 KB) nach Linux `si_irq_init`, Handler nach `si_irq_ack`/
+  `si_irq_process`, in `bi->HardInterrupt` eingetragen und mit
+  AddIntServer(MapInterrupt) angemeldet (wie RadeonHD), `SetInterrupt`
+  schaltet die VBlank-Quelle des CRTC. `BIF_VBLANKINTERRUPT` nur nach
+  Selbsttest (mindestens 2 Interrupts in 200 ms); Interruptleitung 0xFF oder
+  nichts angekommen: wie bisher ohne Interrupt.
+
+**0.60h -- YUV-Bitmaps an graphics.library, Fence zweimal lesen, Testschalter rm_vram.**
+Log 0.60g: Emotion legt sein Videobild in ein Bitmap mit Format 19
+(YUV420P, planar) im Kartenspeicher; FillRect darauf nahm radeon.chip als
+4 Byte pro Pixel (`rchip_format_bpp`) und zeichnete über das Bild hinaus.
+mpv: keine Aufrufe der Kopiermethoden, keine abgelehnte CPU-Sicht; Puffer
+mit Flags 0x114 landen in Heap 4 (Kartenspeicher, nur GPU), RadeonHD gibt
+sie (Probe bei Tester 2) im Hauptspeicher mit CPU-Sicht heraus.
+- 2D-Slots (Fill, Blit, BlitNMC, Invert, Template, Pattern): Bitmaps außer
+  8/16/24/32-Bit-RGB gehen an die Routine von graphics.library (…FB), ohne
+  sie wird nichts gezeichnet statt falsch. Log einmal je Slot und Format.
+- Fence im Hauptspeicher: `fence_lost` las den Wert vor der Prüfung „Ring
+  leer, GPU idle“; wurde der Wartende dazwischen aufgehalten, war die GPU
+  fertig und der Fence geschrieben, gemeldet wurde aber verloren. Jetzt wird
+  nach der Prüfung bis 2 ms nachgelesen; ist er da, bleibt er im
+  Hauptspeicher (Log `fence in main memory there on the second read`, in
+  der Statistik `fence ... late (second read), kept`). Erst wenn er dann
+  noch fehlt, zurück ins VRAM wie bisher.
+- Testschalter `ENV:radeon.chip/rm_vram` = off (gelesen vom DOS-Prozess der
+  DPM-Einstellungen nach dem Start): Heap 4 wird nicht benutzt, solche
+  Puffer kommen ins GTT wie bei RadeonHD. Standard unverändert.
+
+**0.60g -- Mehr Log für Videoplayer (nur Log, kein anderes Verhalten).**
+Befund 0.60f (QEMU, R9 270X): Emotion zeigt senkrechte Streifen, das Bild
+schwach dahinter; Falke_34s mpv (libplacebo über mesa.library) ein rotes Bild
+mit grün/gelben Kanten und meldet „mesa.library delivers wrong data for PBO
+texture uploads“. Mit RadeonHD.chip ist beides richtig. Das Log von 0.60f
+zeigte nicht, was die Programme aufrufen: Composite-Aufrufe nur die ersten 4,
+Rückfallgründe nur 24 Zeilen (vor dem Video verbraucht).
+- Composite: jede neue Aufrufart einmal (`composite: new kind #n: op, source
+  fmt/Größe/Ort, destination fmt/Größe/Ort, flags, scale, mask, vertex
+  array`), jeder neue Rückfallgrund einmal (`... -- first time`), danach wie
+  bisher höchstens 24 Wiederholungen.
+- 2D-Slots: Bitmaps mit einem Format außer 8/16/24/32-Bit-RGB (YUV, ALPHA8)
+  einmal je Slot und Format (`rchip_format_bpp()` nimmt sie als 4 Byte).
+- RM: die nicht umgesetzten Methoden (+24, +84, +88, +100, +104/+108 Kopien,
+  +112, +116) melden Aufrufe mit den ersten acht Argumenten (erste 8, dann
+  jede 256.); Rückgabe unverändert (0, Kopien -1). AllocBuffer: jedes neue
+  Paar (Flags, Heap) einmal. LockView: jede neue abgelehnte Kombination
+  (Flags, Heap, Grund) einmal, dann jede 256.
+Spur: RadeonHD (Probe unter Tester-Tahiti) gibt auch Puffer mit
+VRAM-Wunsch (Flags 20/276) mit CPU-Sicht im GTT heraus; radeon.chip legt sie
+in Heap 4 ohne CPU-Sicht, die Kopiermethoden fehlen.
+
 **0.60f -- Leistungsstufe auto/low/high, Standard high.**
 Log 0.60e: RLC läuft, CGCG aus wie Linux, aber unter Mesa-Last 6..24 %
 3D-Auslastung und 80..94 % der Zeit Stufe 0, sonst Stufe 1; die Zeit in

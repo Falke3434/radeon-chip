@@ -387,7 +387,15 @@ void rchip_mode_switch(struct RChip *rc, struct ModeInfo *mi)
     static struct radeon_mode from_mi;
     uint32 w = mi->Width, h = mi->Height;
 
-    if (!rc->kms || (rc->hw_w == w && rc->hw_h == h))
+    if (!rc->kms)
+        return;
+    /* 0.61: monitor moved to another output (RadeonHD rhdHPDCheck at a
+     * mode switch): the mode is set again on the new output */
+    if (rc->dpms_level == DPMS_ON && radeon_kms_hpd_check(&rc->rs)) {
+        DCHIP("mode switch: monitor found on another output -- mode is set there");
+        rc->hw_w = rc->hw_h = 0;
+    }
+    if (rc->hw_w == w && rc->hw_h == h)
         return;
     const struct radeon_mode *m = rchip_find_timing(rc, w, h);
     if (!m && rchip_timing_from_modeinfo(mi, &from_mi)) {
@@ -404,6 +412,8 @@ void rchip_mode_switch(struct RChip *rc, struct ModeInfo *mi)
     if (radeon_kms_set_mode(&rc->rs, m)) {
         rc->hw_w = w;
         rc->hw_h = h;
+        rc->hw_mode = *m;
+        rc->hw_mode_ok = TRUE;
         rchip_info_mode(m);
         rc->scan_applied = FALSE;           /* rewrite surface + viewport */
         rchip_cursor_restore(rc);
@@ -417,6 +427,8 @@ void rchip_mode_switch(struct RChip *rc, struct ModeInfo *mi)
     if (radeon_kms_set_mode(&rc->rs, back)) {
         rc->hw_w = back->hdisplay;
         rc->hw_h = back->vdisplay;
+        rc->hw_mode = *back;
+        rc->hw_mode_ok = TRUE;
         rchip_info_mode(back);
         rchip_dpm_display(rc, back);
     } else {
@@ -424,4 +436,70 @@ void rchip_mode_switch(struct RChip *rc, struct ModeInfo *mi)
     }
     rc->scan_applied = FALSE;
     rchip_cursor_restore(rc);
+}
+
+/* 0.61: SetDPMSLevel.  Linux (DRM helper, legacy radeon): DPMS off =
+ * encoder and CRTC off (radeon_kms_dpms), then radeon_pm_compute_clocks
+ * with no display active; on = CRTC and encoder on, the LUT loaded again
+ * (atombios_crtc_dpms: radeon_crtc_load_lut) and the power state for the
+ * mode.  Up to 0.60 the level was only stored. */
+void rchip_dpms(struct RChip *rc, ULONG level)
+{
+    BOOL on = level == DPMS_ON, was = rc->dpms_level == DPMS_ON;
+
+    rc->dpms_level = level;
+    if (on == was || !rc->kms || rc->crtc < 0)
+        return;
+    if (!on)
+        rchip_accel_sync(rc);
+    if (!radeon_kms_dpms(&rc->rs, on))
+        DCHIP("DPMS: switching the display %s failed", on ? "on" : "off");
+    else
+        DCHIP("DPMS: display switched %s", on ? "on" : "off");
+    if (on) {
+        rc->scan_applied = FALSE;           /* surface and LUT again */
+        rchip_scanout_apply(rc);
+        rchip_cursor_restore(rc);
+        rchip_dpm_display(rc, rc->hw_mode_ok ? &rc->hw_mode : &rc->fw_mode);
+    } else {
+        rchip_dpm_display(rc, NULL);
+    }
+}
+
+/* 0.61: after a GPU reset.  evergreen_mc_stop() switched the CRTCs off
+ * (CRTC_MASTER_EN, "hack to avoid strange behavior with EFI") and
+ * evergreen_mc_resume() put VRAM offset 0 into the surface addresses;
+ * Linux radeon_gpu_reset() then sets the mode again
+ * (drm_helper_resume_force_mode).  Here: the mode set when this driver has
+ * set one, otherwise (firmware mode) the two CRTC registers as they were;
+ * then the surface, the LUT and the pointer. */
+#define RST_CRTC_CONTROL        0x6e70
+#define RST_CRTC_BLANK_CONTROL  0x6e74
+#define RST_CRTC_UPDATE_LOCK    0x6ed4
+void rchip_display_after_reset(struct RChip *rc, uint32 crtc_ctl, uint32 blank_ctl, BOOL dc_reset)
+{
+    struct RadeonState *rs = &rc->rs;
+    BOOL done = FALSE;
+
+    if (rc->crtc < 0)
+        return;
+    if (rc->kms && radeon_kms_active() && rc->hw_mode_ok) {
+        done = radeon_kms_set_mode(rs, &rc->hw_mode);
+        DCHIP("gfx reset: mode %ux%u set again%s", rc->hw_mode.hdisplay, rc->hw_mode.vdisplay,
+              done ? "" : " -- FAILED");
+    }
+    if (!done) {
+        uint32 o = radeon_eg_crtc_offset(rc->crtc);
+        if (dc_reset)
+            DCHIP("gfx reset: the display block was reset as well; CRTC registers written back");
+        rad_wreg32(rs, RST_CRTC_UPDATE_LOCK + o, 1);
+        rad_wreg32(rs, RST_CRTC_CONTROL + o, crtc_ctl);
+        rad_wreg32(rs, RST_CRTC_BLANK_CONTROL + o, blank_ctl);
+        rad_wreg32(rs, RST_CRTC_UPDATE_LOCK + o, 0);
+    }
+    rc->scan_applied = FALSE;
+    rchip_scanout_apply(rc);
+    rchip_cursor_restore(rc);
+    if (rc->dpms_level != DPMS_ON && rc->kms)
+        radeon_kms_dpms(rs, FALSE);
 }

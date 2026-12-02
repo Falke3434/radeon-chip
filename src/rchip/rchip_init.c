@@ -24,6 +24,7 @@
  */
 
 #include "rchip/rchip.h"
+#include "radeon/radeon_golden.h"
 
 static void rchip_free(struct ExecIFace *IExec)
 {
@@ -80,6 +81,9 @@ BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc)
         rchip_free(IExec);
         return FALSE;
     }
+    /* 0.61: PLX PCI-to-PCIe bridge above the card: blind prefetch, as
+     * RadeonHD.chip does after identifying the chip (rchip_bridge.c) */
+    rchip_bridge_prefetch(rc);
 
     /* --- 3. state of the card --- */
     radeon_card_posted(rs);
@@ -136,6 +140,14 @@ BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc)
      * starts in that boot state and changes the clocks by load after the
      * first mode set.  Only if DPM cannot be started are the clocks
      * raised statically as in 0.54..0.59. */
+    /* 0.61: all Linux golden registers first, as si_init() does with
+     * si_init_golden_registers() before radeon_pm_init() and si_startup()
+     * (display, memory controller, VM, audio and graphics block) */
+    if (!rs->shared) {
+        unsigned ng = radeon_golden_apply_all(rs);
+        if (ng)
+            DCHIP("golden registers of the Linux driver written (%u entries, all of the table)", ng);
+    }
     if (rs->atom && !rs->shared && !rchip_dpm_init(rc))
         radeon_atom_raise_clocks(rs);
     rc->fb_gpu  = (uint64)(rad_rreg32(rs, 0x2024) & 0xFFFFu) << 24;
@@ -214,6 +226,9 @@ BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc)
     rchip_gfx_init(rc);
     rchip_accel_init(rc, bi);
     rchip_cursor_init(rc, bi);
+    /* 0.61: VBlank interrupt (after the engine start: si_quiesce in
+     * rchip_gfx_init switches off what a previous driver left on) */
+    rchip_irq_init(rc, bi);
 
     DCHIP("InitCard OK: %s, MemBase=%p MemSize=%lu Flags=0x%lx",
           radeon_chip_name(rs->chip), bi->MemoryBase,

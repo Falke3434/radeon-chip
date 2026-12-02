@@ -201,14 +201,20 @@ static void rchip_SetDAC(struct BoardInfo *bi, RGBFTYPE format)
 static void rchip_SetDPMSLevel(struct BoardInfo *bi, ULONG level)
 {
     (void)bi;
-    if (g_rchip) g_rchip->dpms_level = level;
     DCHIP("SetDPMSLevel(%lu)", (unsigned long)level);
-    if (g_rchip) rchip_accel_stats(g_rchip, TRUE);
+    if (g_rchip) {
+        rchip_dpms(g_rchip, level);         /* 0.61: display really off / on */
+        rchip_accel_stats(g_rchip, TRUE);
+    }
 }
 
+/* 0.61: the VBlank interrupt source on / off (rchip_irq.c); without the
+ * interrupt (BIF_VBLANKINTERRUPT not set) nothing to do */
 static BOOL rchip_SetInterrupt(struct BoardInfo *bi, BOOL enable)
 {
-    (void)bi; (void)enable;
+    (void)bi;
+    if (g_rchip && g_rchip->irq)
+        return rchip_irq_set(g_rchip, enable);
     return TRUE;
 }
 

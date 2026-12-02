@@ -382,6 +382,9 @@ BOOL   radeon_kms_set_mode(struct RadeonState *rs, const struct radeon_mode *m);
 int    radeon_kms_get_edid(const uint8 **edid);
 /* TRUE if m is consistent and within the output's and monitor's limits. */
 BOOL   radeon_kms_mode_valid(const struct radeon_mode *m);
+BOOL   radeon_kms_dpms(struct RadeonState *rs, BOOL on);   /* 0.61: DPMS on / off */
+BOOL   radeon_kms_active(void);                            /* 0.61: a mode of this driver is set */
+BOOL   radeon_kms_hpd_check(struct RadeonState *rs);      /* 0.61: TRUE = output changed */
 /* Highest pixel clock of the output with its monitor, kHz (0 = unknown). */
 uint32 radeon_kms_max_clock(void);
 
@@ -392,6 +395,12 @@ uint32 radeon_kms_max_clock(void);
 BOOL   radeon_si_gfx_init(struct RadeonState *rs, volatile uint32 *ring_cpu,
                           uint64 ring_gpu, uint32 ring_bytes, uint64 rptr_wb_gpu);
 void   radeon_si_gfx_stop(struct RadeonState *rs);
+/* 0.61: GPU reset after a hang (Linux si_asic_reset, soft reset only) */
+BOOL   radeon_si_gfx_hung(struct RadeonState *rs);          /* a fence did not come */
+uint32 radeon_si_gfx_reset_check(struct RadeonState *rs);   /* si_gpu_check_soft_reset */
+uint32 radeon_si_gfx_soft_reset(struct RadeonState *rs, uint32 reset_mask); /* -> mask still busy */
+BOOL   radeon_si_gfx_restart(struct RadeonState *rs);       /* gpu_init, RLC, CP, ring test */
+BOOL   radeon_si_gfx_2d_restart(struct RadeonState *rs);    /* 2D state, fences completed */
 /* 2D drawing with the 3D engine (after radeon_si_gfx_init): shader block
  * (256-byte aligned, 0x500 bytes), fence dword, test block (2 KB, 256-byte
  * aligned).  Runs a self-test; FALSE: no drawing.  The drawing calls wait
@@ -490,6 +499,7 @@ BOOL   radeon_si_gart_enable(const struct RadeonState *rs, volatile uint32 *tabl
                              uint64 table_gpu, uint32 pages, uint64 dummy_gpu, uint64 *start_out);
 void   radeon_si_gart_disable(const struct RadeonState *rs);
 void   radeon_si_gart_flush(const struct RadeonState *rs);
+void   radeon_si_gart_reprogram(const struct RadeonState *rs);   /* 0.61: after a GPU reset */
 void   radeon_si_gart_map(uint32 page, uint64 bus);
 void   radeon_si_gart_unmap(uint32 page);
 BOOL   radeon_si_gart_on(void);
@@ -519,6 +529,7 @@ struct radeon_gfx_stats {
     uint32 forced, trailing;                /* flushes: ring full / trailing flush    */
     uint32 cs_ops;                          /* fills/copies done by compute (0.45)    */
     uint32 fence_lost;                      /* fence in main memory not written (0.48) */
+    uint32 fence_late;                      /* ... but there on the second read (0.60h) */
     uint32 client_ibs;                      /* command buffers of the RM client (0.52) */
     uint64 t_begin, t_emit, t_finish, t_wait;   /* ticks: space+barrier, state+draw, fence+doorbell, waiting */
 };

@@ -1415,6 +1415,7 @@ static struct {
     bool             cb_kill;
     u32              ps_code;       /* SH_* offset of the pixel shader set, 0 = none */
     u32              batch;         /* draws per doorbell + fence (1: after each draw) */
+    bool             hung;          /* 0.61: a fence did not come (wait_seq timeout) */
     struct radeon_gfx_stats st;
 } R;
 
@@ -1589,6 +1590,10 @@ void radeon_si_gfx_set_pre_cp(void (*fn)(void *ctx, uint32 se, uint32 sh_per_se,
     g_pre_cp_ctx = ctx;
 }
 
+/* 0.61: what the GPU reset needs to start the CP again */
+static struct fw_blob g_fw[3];
+static uint64 g_rptr_wb_gpu;
+
 BOOL radeon_si_gfx_init(struct RadeonState *rs, volatile uint32 *ring_cpu,
                         uint64 ring_gpu, uint32 ring_bytes, uint64 rptr_wb_gpu)
 {
@@ -1638,6 +1643,9 @@ BOOL radeon_si_gfx_init(struct RadeonState *rs, volatile uint32 *ring_cpu,
         g_pre_cp(g_pre_cp_ctx, rdev->config.si.max_shader_engines,
                  rdev->config.si.max_sh_per_se, rdev->config.si.max_cu_per_sh);
 
+    for (int k = 0; k < 3; k++)
+        g_fw[k] = fw[k];
+    g_rptr_wb_gpu = rptr_wb_gpu;
     if (!si_cp_load_microcode(rdev, fw))
         return FALSE;
     if (!si_cp_resume(rdev, rptr_wb_gpu)) {
@@ -1655,6 +1663,562 @@ void radeon_si_gfx_stop(struct RadeonState *rs)
         return;
     si_cp_enable(rdev, false);
     R.ready = FALSE;
+}
+
+/* ---------------------------------------------------------------------
+ * 0.61: GPU reset after a hang -- Linux si_asic_reset() (soft reset only;
+ * radeon_hard_reset is 0 by default, so Linux does no PCI config reset
+ * either) with si_gpu_check_soft_reset() / si_gpu_soft_reset() and the
+ * evergreen_mc_stop() / evergreen_mc_resume() it calls.  What Linux
+ * radeon_gpu_reset() does afterwards is done by radeon.chip's own start
+ * code: radeon_si_gfx_restart() (si_gpu_init, RLC, CP, ring test),
+ * radeon_si_gfx_2d_restart() (fences forced complete, 2D state again),
+ * the DMA engine and the mode set in rchip_gfx.c.  Not done: Linux
+ * radeon_resume() also runs atom_asic_init() and the power management
+ * resume (si_resume); the SMC is not touched by the soft reset.
+ * --------------------------------------------------------------------- */
+static void emit_2d_state(struct radeon_device *rdev);
+static void emit_fence(void);
+static bool wait_seq(struct radeon_device *rdev, u32 seq, const char *what);
+
+#define EG_CRTC_CONTROL               0x6e70
+#define   EG_CRTC_MASTER_EN           (1u << 0)
+#define EG_CRTC_BLANK_CONTROL         0x6e74
+#define   EG_CRTC_BLANK_DATA_EN       (1u << 8)
+#define EG_CRTC_STATUS                0x6e8c
+#define   EG_CRTC_V_BLANK             (1u << 0)
+#define EG_CRTC_STATUS_POSITION       0x6e90
+#define EG_CRTC_STATUS_HV_COUNT       0x6ea0
+#define EG_CRTC_UPDATE_LOCK           0x6ed4
+#define EG_MASTER_UPDATE_LOCK         0x6ef4
+#define EG_MASTER_UPDATE_MODE         0x6ef8
+#define EG_GRPH_UPDATE                0x6844
+#define   EG_GRPH_SURFACE_UPDATE_PENDING (1u << 2)
+#define   EG_GRPH_UPDATE_LOCK         (1u << 16)
+#define EG_GRPH_PRIMARY_SURFACE_ADDRESS        0x6810
+#define EG_GRPH_SECONDARY_SURFACE_ADDRESS      0x6814
+#define EG_GRPH_PRIMARY_SURFACE_ADDRESS_HIGH   0x681c
+#define EG_GRPH_SECONDARY_SURFACE_ADDRESS_HIGH 0x6820
+#define EG_VGA_MEMORY_BASE_ADDRESS    0x310
+#define EG_VGA_MEMORY_BASE_ADDRESS_HIGH 0x324
+#define EG_VGA_RENDER_CONTROL         0x300
+#define EG_BLACKOUT_MODE_MASK         0x00000007
+#define RST_CP_STALLED_STAT1          0x8674
+#define RST_CP_STALLED_STAT2          0x8678
+#define RST_CP_BUSY_STAT              0x867C
+#define RST_CP_STAT                   0x8680
+#define R600_BIOS_3_SCRATCH_REG       0x1730
+#define S3_ASIC_GUI_ENGINE_HUNG       0x20000000u
+
+#define RESET_GFX      (1u << 0)
+#define RESET_COMPUTE  (1u << 1)
+#define RESET_DMA      (1u << 2)
+#define RESET_CP       (1u << 3)
+#define RESET_GRBM     (1u << 4)
+#define RESET_DMA1     (1u << 5)
+#define RESET_RLC      (1u << 6)
+#define RESET_SEM      (1u << 7)
+#define RESET_IH       (1u << 8)
+#define RESET_VMC      (1u << 9)
+#define RESET_MC       (1u << 10)
+#define RESET_DISPLAY  (1u << 11)
+
+struct mc_save {                    /* Linux struct evergreen_mc_save */
+    u32  vga_render_control;
+    u32  vga_hdp_control;
+    bool crtc_enabled[6];
+};
+
+static int reset_num_crtc(struct radeon_device *rdev)
+{
+    int n = radeon_num_crtc(rdev->family);
+    return n > 6 ? 6 : n;
+}
+
+/* Linux evergreen_is_display_hung() */
+static bool rst_display_hung(struct radeon_device *rdev)
+{
+    u32 crtc_hung = 0, crtc_status[6] = { 0 }, i, j, tmp;
+    int n = reset_num_crtc(rdev);
+
+    for (i = 0; i < (u32)n; i++) {
+        if (RREG32(EG_CRTC_CONTROL + crtc_offsets[i]) & EG_CRTC_MASTER_EN) {
+            crtc_status[i] = RREG32(EG_CRTC_STATUS_HV_COUNT + crtc_offsets[i]);
+            crtc_hung |= (1u << i);
+        }
+    }
+    for (j = 0; j < 10; j++) {
+        for (i = 0; i < (u32)n; i++) {
+            if (crtc_hung & (1u << i)) {
+                tmp = RREG32(EG_CRTC_STATUS_HV_COUNT + crtc_offsets[i]);
+                if (tmp != crtc_status[i])
+                    crtc_hung &= ~(1u << i);
+            }
+        }
+        if (crtc_hung == 0)
+            return false;
+        udelay(100);
+    }
+    return true;
+}
+
+/* Linux si_gpu_check_soft_reset() */
+static u32 rst_check(struct radeon_device *rdev)
+{
+    u32 reset_mask = 0, tmp;
+
+    tmp = RREG32(GRBM_STATUS);
+    if (tmp & (PA_BUSY | SC_BUSY | BCI_BUSY | SX_BUSY | TA_BUSY | VGT_BUSY |
+               DB_BUSY | CB_BUSY | GDS_BUSY | SPI_BUSY | IA_BUSY | IA_BUSY_NO_DMA))
+        reset_mask |= RESET_GFX;
+    if (tmp & (CF_RQ_PENDING | PF_RQ_PENDING | CP_BUSY | CP_COHERENCY_BUSY))
+        reset_mask |= RESET_CP;
+    if (tmp & GRBM_EE_BUSY)
+        reset_mask |= RESET_GRBM | RESET_GFX | RESET_CP;
+
+    tmp = RREG32(GRBM_STATUS2);
+    if (tmp & (RLC_RQ_PENDING | RLC_BUSY))
+        reset_mask |= RESET_RLC;
+
+    tmp = RREG32(DMA_STATUS_REG + DMA0_REGISTER_OFFSET);
+    if (!(tmp & DMA_IDLE))
+        reset_mask |= RESET_DMA;
+    tmp = RREG32(DMA_STATUS_REG + DMA1_REGISTER_OFFSET);
+    if (!(tmp & DMA_IDLE))
+        reset_mask |= RESET_DMA1;
+
+    tmp = RREG32(SRBM_STATUS2);
+    if (tmp & DMA_BUSY)
+        reset_mask |= RESET_DMA;
+    if (tmp & DMA1_BUSY)
+        reset_mask |= RESET_DMA1;
+
+    tmp = RREG32(SRBM_STATUS);
+    if (tmp & IH_BUSY)
+        reset_mask |= RESET_IH;
+    if (tmp & SEM_BUSY)
+        reset_mask |= RESET_SEM;
+    if (tmp & GRBM_RQ_PENDING)
+        reset_mask |= RESET_GRBM;
+    if (tmp & VMC_BUSY)
+        reset_mask |= RESET_VMC;
+    if (tmp & (MCB_BUSY | MCB_NON_DISPLAY_BUSY | MCC_BUSY | MCD_BUSY))
+        reset_mask |= RESET_MC;
+
+    if (rst_display_hung(rdev))
+        reset_mask |= RESET_DISPLAY;
+
+    tmp = RREG32(VM_L2_STATUS);
+    if (tmp & L2_BUSY)
+        reset_mask |= RESET_VMC;
+
+    /* Skip MC reset as it's mostly likely not hung, just busy */
+    if (reset_mask & RESET_MC)
+        reset_mask &= ~RESET_MC;
+    return reset_mask;
+}
+
+/* Linux evergreen_print_gpu_status_regs() */
+static void rst_print_status(struct radeon_device *rdev)
+{
+    DRAD("gfx reset:   GRBM_STATUS 0x%08lx, GRBM_STATUS_SE0 0x%08lx, GRBM_STATUS_SE1 0x%08lx",
+         (unsigned long)RREG32(GRBM_STATUS), (unsigned long)RREG32(GRBM_STATUS_SE0),
+         (unsigned long)RREG32(GRBM_STATUS_SE1));
+    DRAD("gfx reset:   SRBM_STATUS 0x%08lx, SRBM_STATUS2 0x%08lx, CP_STALLED_STAT1 0x%08lx, "
+         "CP_STALLED_STAT2 0x%08lx, CP_BUSY_STAT 0x%08lx, CP_STAT 0x%08lx",
+         (unsigned long)RREG32(SRBM_STATUS), (unsigned long)RREG32(SRBM_STATUS2),
+         (unsigned long)RREG32(RST_CP_STALLED_STAT1), (unsigned long)RREG32(RST_CP_STALLED_STAT2),
+         (unsigned long)RREG32(RST_CP_BUSY_STAT), (unsigned long)RREG32(RST_CP_STAT));
+    DRAD("gfx reset:   DMA_STATUS_REG 0x%08lx / 0x%08lx",
+         (unsigned long)RREG32(DMA_STATUS_REG + DMA0_REGISTER_OFFSET),
+         (unsigned long)RREG32(DMA_STATUS_REG + DMA1_REGISTER_OFFSET));
+}
+
+/* Linux dce4_is_in_vblank / dce4_is_counter_moving / dce4_wait_for_vblank */
+static bool rst_in_vblank(struct radeon_device *rdev, int crtc)
+{
+    return (RREG32(EG_CRTC_STATUS + crtc_offsets[crtc]) & EG_CRTC_V_BLANK) != 0;
+}
+
+static bool rst_counter_moving(struct radeon_device *rdev, int crtc)
+{
+    u32 pos1 = RREG32(EG_CRTC_STATUS_POSITION + crtc_offsets[crtc]);
+    u32 pos2 = RREG32(EG_CRTC_STATUS_POSITION + crtc_offsets[crtc]);
+    return pos1 != pos2;
+}
+
+static void rst_wait_for_vblank(struct radeon_device *rdev, int crtc)
+{
+    unsigned i = 0;
+
+    if (crtc >= reset_num_crtc(rdev))
+        return;
+    if (!(RREG32(EG_CRTC_CONTROL + crtc_offsets[crtc]) & EG_CRTC_MASTER_EN))
+        return;
+    while (rst_in_vblank(rdev, crtc)) {
+        if (i++ % 100 == 0) {
+            if (!rst_counter_moving(rdev, crtc))
+                break;
+        }
+    }
+    while (!rst_in_vblank(rdev, crtc)) {
+        if (i++ % 100 == 0) {
+            if (!rst_counter_moving(rdev, crtc))
+                break;
+        }
+    }
+}
+
+/* Linux evergreen_mc_wait_for_idle() */
+static int rst_mc_wait_for_idle(struct radeon_device *rdev)
+{
+    unsigned i;
+    for (i = 0; i < rdev->usec_timeout; i++) {
+        if (!(RREG32(SRBM_STATUS) & 0x1F00))
+            return 0;
+        udelay(1);
+    }
+    return -1;
+}
+
+/* Linux evergreen_mc_stop() (DCE6: no DP SST blanking, that is DCE5) */
+static void rst_mc_stop(struct radeon_device *rdev, struct mc_save *save)
+{
+    u32 crtc_enabled, tmp, frame_count, blackout;
+    int i, j, n = reset_num_crtc(rdev);
+
+    save->vga_render_control = RREG32(EG_VGA_RENDER_CONTROL);
+    save->vga_hdp_control = RREG32(VGA_HDP_CONTROL);
+    /* disable VGA render */
+    WREG32(EG_VGA_RENDER_CONTROL, 0);
+    /* blank the display controllers */
+    for (i = 0; i < n; i++) {
+        crtc_enabled = RREG32(EG_CRTC_CONTROL + crtc_offsets[i]) & EG_CRTC_MASTER_EN;
+        if (crtc_enabled) {
+            save->crtc_enabled[i] = true;
+            tmp = RREG32(EG_CRTC_BLANK_CONTROL + crtc_offsets[i]);
+            if (!(tmp & EG_CRTC_BLANK_DATA_EN)) {
+                rst_wait_for_vblank(rdev, i);
+                WREG32(EG_CRTC_UPDATE_LOCK + crtc_offsets[i], 1);
+                tmp |= EG_CRTC_BLANK_DATA_EN;
+                WREG32(EG_CRTC_BLANK_CONTROL + crtc_offsets[i], tmp);
+                WREG32(EG_CRTC_UPDATE_LOCK + crtc_offsets[i], 0);
+            }
+            /* wait for the next frame */
+            frame_count = RREG32(CRTC_STATUS_FRAME_COUNT + crtc_offsets[i]);
+            for (j = 0; j < (int)rdev->usec_timeout; j++) {
+                if (RREG32(CRTC_STATUS_FRAME_COUNT + crtc_offsets[i]) != frame_count)
+                    break;
+                udelay(1);
+            }
+            /* XXX this is a hack to avoid strange behavior with EFI on certain systems */
+            WREG32(EG_CRTC_UPDATE_LOCK + crtc_offsets[i], 1);
+            tmp = RREG32(EG_CRTC_CONTROL + crtc_offsets[i]);
+            tmp &= ~EG_CRTC_MASTER_EN;
+            WREG32(EG_CRTC_CONTROL + crtc_offsets[i], tmp);
+            WREG32(EG_CRTC_UPDATE_LOCK + crtc_offsets[i], 0);
+            save->crtc_enabled[i] = false;
+        } else {
+            save->crtc_enabled[i] = false;
+        }
+    }
+
+    rst_mc_wait_for_idle(rdev);
+
+    blackout = RREG32(MC_SHARED_BLACKOUT_CNTL);
+    if ((blackout & EG_BLACKOUT_MODE_MASK) != 1) {
+        /* Block CPU access */
+        WREG32(BIF_FB_EN, 0);
+        /* blackout the MC */
+        blackout &= ~EG_BLACKOUT_MODE_MASK;
+        WREG32(MC_SHARED_BLACKOUT_CNTL, blackout | 1);
+    }
+    /* wait for the MC to settle */
+    udelay(100);
+
+    /* lock double buffered regs */
+    for (i = 0; i < n; i++) {
+        if (save->crtc_enabled[i]) {
+            tmp = RREG32(EG_GRPH_UPDATE + crtc_offsets[i]);
+            if (!(tmp & EG_GRPH_UPDATE_LOCK)) {
+                tmp |= EG_GRPH_UPDATE_LOCK;
+                WREG32(EG_GRPH_UPDATE + crtc_offsets[i], tmp);
+            }
+            tmp = RREG32(EG_MASTER_UPDATE_LOCK + crtc_offsets[i]);
+            if (!(tmp & 1)) {
+                tmp |= 1;
+                WREG32(EG_MASTER_UPDATE_LOCK + crtc_offsets[i], tmp);
+            }
+        }
+    }
+}
+
+/* Linux evergreen_mc_resume(); vram_start = MC_VM_FB_LOCATION start */
+static void rst_mc_resume(struct radeon_device *rdev, struct mc_save *save)
+{
+    u32 tmp, frame_count;
+    int i, j, n = reset_num_crtc(rdev);
+    uint64 vram_start = (uint64)(RREG32(0x2024) & 0xFFFFu) << 24;
+
+    /* update crtc base addresses */
+    for (i = 0; i < n; i++) {
+        WREG32(EG_GRPH_PRIMARY_SURFACE_ADDRESS_HIGH + crtc_offsets[i], (u32)(vram_start >> 32));
+        WREG32(EG_GRPH_SECONDARY_SURFACE_ADDRESS_HIGH + crtc_offsets[i], (u32)(vram_start >> 32));
+        WREG32(EG_GRPH_PRIMARY_SURFACE_ADDRESS + crtc_offsets[i], (u32)vram_start);
+        WREG32(EG_GRPH_SECONDARY_SURFACE_ADDRESS + crtc_offsets[i], (u32)vram_start);
+    }
+    WREG32(EG_VGA_MEMORY_BASE_ADDRESS_HIGH, (u32)(vram_start >> 32));
+    WREG32(EG_VGA_MEMORY_BASE_ADDRESS, (u32)vram_start);
+
+    /* unlock regs and wait for update */
+    for (i = 0; i < n; i++) {
+        if (save->crtc_enabled[i]) {
+            tmp = RREG32(EG_MASTER_UPDATE_MODE + crtc_offsets[i]);
+            if ((tmp & 0x7) != 0) {
+                tmp &= ~0x7u;
+                WREG32(EG_MASTER_UPDATE_MODE + crtc_offsets[i], tmp);
+            }
+            tmp = RREG32(EG_GRPH_UPDATE + crtc_offsets[i]);
+            if (tmp & EG_GRPH_UPDATE_LOCK) {
+                tmp &= ~EG_GRPH_UPDATE_LOCK;
+                WREG32(EG_GRPH_UPDATE + crtc_offsets[i], tmp);
+            }
+            tmp = RREG32(EG_MASTER_UPDATE_LOCK + crtc_offsets[i]);
+            if (tmp & 1) {
+                tmp &= ~1u;
+                WREG32(EG_MASTER_UPDATE_LOCK + crtc_offsets[i], tmp);
+            }
+            for (j = 0; j < (int)rdev->usec_timeout; j++) {
+                tmp = RREG32(EG_GRPH_UPDATE + crtc_offsets[i]);
+                if ((tmp & EG_GRPH_SURFACE_UPDATE_PENDING) == 0)
+                    break;
+                udelay(1);
+            }
+        }
+    }
+
+    /* unblackout the MC */
+    tmp = RREG32(MC_SHARED_BLACKOUT_CNTL);
+    tmp &= ~EG_BLACKOUT_MODE_MASK;
+    WREG32(MC_SHARED_BLACKOUT_CNTL, tmp);
+    /* allow CPU access */
+    WREG32(BIF_FB_EN, FB_READ_EN | FB_WRITE_EN);
+
+    for (i = 0; i < n; i++) {
+        if (save->crtc_enabled[i]) {
+            tmp = RREG32(EG_CRTC_BLANK_CONTROL + crtc_offsets[i]);
+            tmp &= ~EG_CRTC_BLANK_DATA_EN;
+            WREG32(EG_CRTC_UPDATE_LOCK + crtc_offsets[i], 1);
+            WREG32(EG_CRTC_BLANK_CONTROL + crtc_offsets[i], tmp);
+            WREG32(EG_CRTC_UPDATE_LOCK + crtc_offsets[i], 0);
+            /* wait for the next frame */
+            frame_count = RREG32(CRTC_STATUS_FRAME_COUNT + crtc_offsets[i]);
+            for (j = 0; j < (int)rdev->usec_timeout; j++) {
+                if (RREG32(CRTC_STATUS_FRAME_COUNT + crtc_offsets[i]) != frame_count)
+                    break;
+                udelay(1);
+            }
+        }
+    }
+    /* Unlock vga access */
+    WREG32(VGA_HDP_CONTROL, save->vga_hdp_control);
+    udelay(1000);
+    WREG32(EG_VGA_RENDER_CONTROL, save->vga_render_control);
+}
+
+/* Linux si_gpu_soft_reset(), from "Disable CP parsing/prefetching" on
+ * (the PG/CG/RLC part before it: radeon_dpm_si_reset_prep) */
+static void rst_soft_reset(struct radeon_device *rdev, u32 reset_mask)
+{
+    struct mc_save save;
+    u32 grbm_soft_reset = 0, srbm_soft_reset = 0, tmp;
+
+    /* Disable CP parsing/prefetching */
+    WREG32(CP_ME_CNTL, CP_ME_HALT | CP_PFP_HALT | CP_CE_HALT);
+
+    if (reset_mask & RESET_DMA) {
+        tmp = RREG32(DMA_RB_CNTL + DMA0_REGISTER_OFFSET);
+        tmp &= ~DMA_RB_ENABLE;
+        WREG32(DMA_RB_CNTL + DMA0_REGISTER_OFFSET, tmp);
+    }
+    if (reset_mask & RESET_DMA1) {
+        tmp = RREG32(DMA_RB_CNTL + DMA1_REGISTER_OFFSET);
+        tmp &= ~DMA_RB_ENABLE;
+        WREG32(DMA_RB_CNTL + DMA1_REGISTER_OFFSET, tmp);
+    }
+
+    udelay(50);
+
+    rst_mc_stop(rdev, &save);
+    if (rst_mc_wait_for_idle(rdev))
+        DRAD("gfx reset: wait for MC idle timed out");
+
+    if (reset_mask & (RESET_GFX | RESET_COMPUTE | RESET_CP))
+        grbm_soft_reset = SOFT_RESET_CB | SOFT_RESET_DB | SOFT_RESET_GDS | SOFT_RESET_PA |
+                          SOFT_RESET_SC | SOFT_RESET_BCI | SOFT_RESET_SPI | SOFT_RESET_SX |
+                          SOFT_RESET_TC | SOFT_RESET_TA | SOFT_RESET_VGT | SOFT_RESET_IA;
+    if (reset_mask & RESET_CP) {
+        grbm_soft_reset |= SOFT_RESET_CP | SOFT_RESET_VGT;
+        srbm_soft_reset |= SOFT_RESET_GRBM;
+    }
+    if (reset_mask & RESET_DMA)
+        srbm_soft_reset |= SOFT_RESET_DMA;
+    if (reset_mask & RESET_DMA1)
+        srbm_soft_reset |= SOFT_RESET_DMA1;
+    if (reset_mask & RESET_DISPLAY)
+        srbm_soft_reset |= SOFT_RESET_DC;
+    if (reset_mask & RESET_RLC)
+        grbm_soft_reset |= SOFT_RESET_RLC;
+    if (reset_mask & RESET_SEM)
+        srbm_soft_reset |= SOFT_RESET_SEM;
+    if (reset_mask & RESET_IH)
+        srbm_soft_reset |= SOFT_RESET_IH;
+    if (reset_mask & RESET_GRBM)
+        srbm_soft_reset |= SOFT_RESET_GRBM;
+    if (reset_mask & RESET_VMC)
+        srbm_soft_reset |= SOFT_RESET_VMC;
+    if (reset_mask & RESET_MC)
+        srbm_soft_reset |= SOFT_RESET_MC;
+
+    if (grbm_soft_reset) {
+        tmp = RREG32(GRBM_SOFT_RESET);
+        tmp |= grbm_soft_reset;
+        DRAD("gfx reset: GRBM_SOFT_RESET=0x%08lx", (unsigned long)tmp);
+        WREG32(GRBM_SOFT_RESET, tmp);
+        tmp = RREG32(GRBM_SOFT_RESET);
+        udelay(50);
+        tmp &= ~grbm_soft_reset;
+        WREG32(GRBM_SOFT_RESET, tmp);
+        tmp = RREG32(GRBM_SOFT_RESET);
+    }
+    if (srbm_soft_reset) {
+        tmp = RREG32(SRBM_SOFT_RESET);
+        tmp |= srbm_soft_reset;
+        DRAD("gfx reset: SRBM_SOFT_RESET=0x%08lx", (unsigned long)tmp);
+        WREG32(SRBM_SOFT_RESET, tmp);
+        tmp = RREG32(SRBM_SOFT_RESET);
+        udelay(50);
+        tmp &= ~srbm_soft_reset;
+        WREG32(SRBM_SOFT_RESET, tmp);
+        tmp = RREG32(SRBM_SOFT_RESET);
+    }
+
+    /* Wait a little for things to settle down */
+    udelay(50);
+
+    rst_mc_resume(rdev, &save);
+    udelay(50);
+
+    rst_print_status(rdev);
+}
+
+static void rst_bios_hung(struct radeon_device *rdev, bool hung)
+{
+    u32 tmp = RREG32(R600_BIOS_3_SCRATCH_REG);
+    if (hung)
+        tmp |= S3_ASIC_GUI_ENGINE_HUNG;
+    else
+        tmp &= ~S3_ASIC_GUI_ENGINE_HUNG;
+    WREG32(R600_BIOS_3_SCRATCH_REG, tmp);
+}
+
+BOOL radeon_si_gfx_hung(struct RadeonState *rs)
+{
+    struct radeon_device *rdev = &g_si;
+    return rdev->rs == rs && R.hung;
+}
+
+uint32 radeon_si_gfx_reset_check(struct RadeonState *rs)
+{
+    struct radeon_device *rdev = &g_si;
+    if (rdev->rs != rs)
+        return 0;
+    return rst_check(rdev);
+}
+
+/* Linux si_asic_reset(rdev, false), without the PG/CG/RLC part (done by
+ * the caller before, radeon_dpm_si_reset_prep).  Returns the mask that is
+ * still busy afterwards. */
+uint32 radeon_si_gfx_soft_reset(struct RadeonState *rs, uint32 reset_mask)
+{
+    struct radeon_device *rdev = &g_si;
+
+    if (rdev->rs != rs)
+        return 0;
+    R.ready = FALSE;
+    R.draw = false;
+    if (reset_mask) {
+        DRAD("gfx reset: GPU softreset: 0x%08lx", (unsigned long)reset_mask);
+        rst_print_status(rdev);
+        DRAD("gfx reset:   VM_CONTEXT1_PROTECTION_FAULT_ADDR 0x%08lx, STATUS 0x%08lx",
+             (unsigned long)RREG32(VM_CONTEXT1_PROTECTION_FAULT_ADDR),
+             (unsigned long)RREG32(VM_CONTEXT1_PROTECTION_FAULT_STATUS));
+        rst_bios_hung(rdev, true);
+        rst_soft_reset(rdev, reset_mask);
+    }
+    reset_mask = rst_check(rdev);
+    if (!reset_mask)
+        rst_bios_hung(rdev, false);
+    return reset_mask;
+}
+
+/* After the soft reset: what si_startup does for the graphics ring --
+ * si_gpu_init, the RLC (g_pre_cp), the CP microcode, si_cp_resume and the
+ * ring test.  The ring state (g_si) is kept, so the 2D state can follow. */
+BOOL radeon_si_gfx_restart(struct RadeonState *rs)
+{
+    struct radeon_device *rdev = &g_si;
+
+    if (rdev->rs != rs || !g_fw[0].data)
+        return FALSE;
+    R.ready = FALSE;
+    for (uint32 i = 0; i < R.dw; i++)
+        R.cpu[i] = CP_PACKET2;
+    si_gpu_init(rdev);
+    if (g_pre_cp)
+        g_pre_cp(g_pre_cp_ctx, rdev->config.si.max_shader_engines,
+                 rdev->config.si.max_sh_per_se, rdev->config.si.max_cu_per_sh);
+    if (!si_cp_load_microcode(rdev, g_fw))
+        return FALSE;
+    if (!si_cp_resume(rdev, g_rptr_wb_gpu)) {
+        si_cp_enable(rdev, false);
+        return FALSE;
+    }
+    R.ready = TRUE;
+    return TRUE;
+}
+
+/* 2D drawing again after radeon_si_gfx_restart: the shaders are still in
+ * VRAM; the GPU state is set again (emit_2d_state).  Fence numbers go on
+ * from where they were: one new fence, written by the engine, completes
+ * every older number (Linux radeon_fence_driver_force_completion after a
+ * reset), so nobody keeps waiting for work the reset threw away. */
+BOOL radeon_si_gfx_2d_restart(struct RadeonState *rs)
+{
+    struct radeon_device *rdev = &g_si;
+
+    if (rdev->rs != rs || !R.ready || !R.sh_gpu || !R.fence_cpu)
+        return FALSE;
+    R.rptr_seen = RREG32(CP_RB0_RPTR);
+    R.pending = R.unfenced = 0;
+    R.need_barrier = true;
+    R.last_reader = R.dirty_writes = false;
+    R.n_wr = R.n_rd = R.n_cw = 0;
+    R.cs_since_barrier = R.cs_since_fence = false;
+    R.cb_ok = false;
+    R.ps_code = 0;
+    R.comp_keep_a = false;
+    if (RREG32(0x90E0) != 0xFFFFFFFF)
+        WREG32(0x90E0, 0xFFFFFFFF);         /* SPI_STATIC_THREAD_MGMT_1, as in 2d_init */
+    emit_2d_state(rdev);
+    R.hung = false;
+    R.draw = true;
+    emit_fence();
+    ring_commit(rdev);
+    if (!wait_seq(rdev, R.seq, "fence after the GPU reset"))
+        return FALSE;
+    R.done_seq = R.seq;
+    return TRUE;
 }
 
 /* ---------------------------------------------------------------------
@@ -2242,6 +2806,29 @@ static bool fence_lost(struct radeon_device *rdev, u32 f, u32 *seq)
         return false;
     if (RREG32(CP_RB0_RPTR) != (R.wptr & (R.dw - 1)) || (RREG32(GRBM_STATUS) & GUI_ACTIVE))
         return false;
+    /* 0.60h: f was read before the ring and the engine were seen idle; if
+     * the caller was held up in between (another task, an interrupt, the
+     * host of a virtual machine), the engine may have finished and written
+     * the fence after that read.  Read it again, for 2 ms (the end-of-pipe
+     * write can still be on its way when GRBM_STATUS is already idle), and
+     * only if it is still behind, give the fence in main memory up. */
+    {
+        unsigned long t1 = radeon_jiffies();
+        do {
+            if (R.fence_inval) R.fence_inval(R.fence_cpu);
+            u32 f2 = bswap32(*R.fence_cpu);
+            if ((int32)(f2 - *seq) >= 0) {
+                static uint32 late_total;      /* R.st is reset with every stats line */
+                R.st.fence_late++;
+                if (++late_total <= 8 || !(late_total & 255))
+                    DRAD("gfx: fence in main memory there on the second read (#%lu; read 0x%08lx "
+                         "first, 0x%08lx now, want 0x%08lx) -- the waiting side was held up, fence "
+                         "stays in main memory", (unsigned long)late_total, (unsigned long)f,
+                         (unsigned long)f2, (unsigned long)*seq);
+                return false;
+            }
+        } while (radeon_jiffies() - t1 <= 2);
+    }
     DRAD("gfx: fence in main memory not written (reads 0x%08lx, want 0x%08lx; engine idle, "
          "ring empty) -- fence back in VRAM", (unsigned long)f, (unsigned long)*seq);
     R.fence_cpu = R.vram_fence_cpu;
@@ -2284,6 +2871,7 @@ static bool wait_seq(struct radeon_device *rdev, u32 seq, const char *what)
                  (unsigned long)RREG32(CP_RB0_RPTR), (unsigned long)(R.wptr & (R.dw - 1)),
                  (unsigned long)RREG32(GRBM_STATUS));
             R.draw = false;
+            R.hung = true;
             return false;
         }
     }
@@ -4135,6 +4723,7 @@ BOOL radeon_si_gfx_2d_init(struct RadeonState *rs, volatile uint8 *sh_cpu, uint6
     };
 
     R.draw = false;
+    R.hung = false;
     R.comp_ok = false;
     R.comp_bil_ok = false;
     R.comp_t_ok = false;

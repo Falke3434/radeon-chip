@@ -230,6 +230,16 @@ static BOOL ring_reserve(struct RChip *rc, uint32 n)
     }
 }
 
+/* 0.61: the 3D engine failed (an operation or a wait did not finish).  Up
+ * to 0.60 2D drawing with it simply stayed off; now the GPU is reset as
+ * Linux radeon_gpu_reset does when a fence does not come (rchip_gfx.c),
+ * which switches it on again if that works.  The caller holds accel_mutex. */
+static void gfx_lost(struct RChip *rc)
+{
+    rc->gfx2d = FALSE;
+    rchip_gfx_reset_locked(rc);
+}
+
 /* Public: wait for the engine (WaitBlitter, CPU drawing, memory freed,
  * mode switch). */
 /* Both engines finished and their writes visible to the CPU: before any
@@ -242,7 +252,7 @@ void rchip_accel_sync(struct RChip *rc)
     if (rc->accel && rc->ring_busy)
         ring_kick_wait(rc);
     if (rc->gfx2d && !radeon_si_gfx_sync(&rc->rs))
-        rc->gfx2d = FALSE;
+        gfx_lost(rc);
     if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
 }
 
@@ -256,14 +266,14 @@ void rchip_accel_idle_locked(struct RChip *rc)
     if (rc->accel && rc->ring_busy)
         ring_kick_wait(rc);
     if (rc->gfx2d && !radeon_si_gfx_sync(&rc->rs))
-        rc->gfx2d = FALSE;
+        gfx_lost(rc);
 }
 
 /* before the DMA engine touches card memory: the 3D engine is done */
 static void gfx_idle(struct RChip *rc)
 {
     if (rc->gfx2d && !radeon_si_gfx_sync(&rc->rs))
-        rc->gfx2d = FALSE;
+        gfx_lost(rc);
 }
 
 static BOOL emit_fill(struct RChip *rc, uint64 dst, uint32 bytes, uint32 value)
@@ -504,7 +514,7 @@ static BOOL gfx_fill(struct RChip *rc, struct RenderInfoChip *ri, WORD x, WORD y
         ring_kick_wait(rc);
     ok = rc->gfx2d && radeon_si_gfx_fill(&rc->rs, rc->fb_gpu + off, ri->BytesPerRow, bpp,
                                          (uint32)x, (uint32)y, w, h, gfx_value(color, bpp), rop3);
-    if (!ok) rc->gfx2d = FALSE;
+    if (!ok) gfx_lost(rc);
     else gfx_arm(rc);
     if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
     if (ok) { size_note(rc, 0, w, h); accel_note(rc, rop3 == 0xCC ? 3 : 5); }
@@ -572,7 +582,7 @@ static BOOL gfx_copy(struct RChip *rc, struct RenderInfoChip *s, struct RenderIn
             done += n;
         }
     }
-    if (!ok) rc->gfx2d = FALSE;
+    if (!ok) gfx_lost(rc);
     else gfx_arm(rc);
     if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
     if (ok) { size_note(rc, 1, w, h); accel_note(rc, overlap ? 6 : rop3 == 0xCC ? 4 : 5); }
@@ -634,10 +644,56 @@ static BOOL dma_copy(struct RChip *rc, struct RenderInfoChip *s, struct RenderIn
     return ok;
 }
 
+/* 0.60g: a drawing call on a bitmap whose pixel format is not one of the
+ * 8/16/24/32-bit RGB formats (YUV, ALPHA8, ...) goes to the log once per
+ * slot and format -- rchip_format_bpp() takes those as 4 bytes per pixel */
+static BOOL fmt_rgb(RGBFTYPE f)
+{
+    switch (f) {
+    case RGBFB_CLUT: case RGBFB_R8G8B8: case RGBFB_B8G8R8:
+    case RGBFB_R5G6B5PC: case RGBFB_R5G5B5PC: case RGBFB_R5G6B5: case RGBFB_R5G5B5:
+    case RGBFB_B5G6R5PC: case RGBFB_B5G5R5PC:
+    case RGBFB_A8R8G8B8: case RGBFB_A8B8G8R8: case RGBFB_R8G8B8A8: case RGBFB_B8G8R8A8:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static void note_format(int slot, const char *what, RGBFTYPE f)
+{
+    static uint32 seen[6];
+    if (fmt_rgb(f))
+        return;
+    uint32 bit = 1u << ((uint32)f & 31);
+    if (slot < 0 || slot > 5 || (seen[slot] & bit))
+        return;
+    seen[slot] |= bit;
+    DCHIP("accel: %s on a bitmap with pixel format %lu (not 8/16/24/32-bit RGB, e.g. YUV) -- "
+          "left to graphics.library", what, (unsigned long)f);
+}
+
+/* 0.60h: radeon.chip draws only on 8/16/24/32-bit RGB bitmaps.  Any other
+ * format (YUV420P from video players, ALPHA8, ...) goes to graphics.library's
+ * own routine, which knows its layout; up to 0.60g radeon.chip took it as 4
+ * bytes per pixel (rchip_format_bpp) and drew past the image.  Without that
+ * routine nothing is drawn rather than something wrong. */
+#define OTHER_FORMAT(f, fb, mark, self, k, w, h, call)                          \
+    do {                                                                        \
+        if (!fmt_rgb(f)) {                                                      \
+            rchip_accel_sync(g_rchip);                                          \
+            if (bi && fb_usable((APTR)bi->fb, mark, (APTR)self))                \
+                { FB_NOTE(k, w, h); call; }                                     \
+            return;                                                             \
+        }                                                                       \
+    } while (0)
+
 static void rchip_FillRect_impl(struct BoardInfo *bi, struct RenderInfoChip *ri,
                            WORD x, WORD y, UWORD w, UWORD h,
                            ULONG color, UBYTE mask, RGBFTYPE format)
 {
+    OTHER_FORMAT(format, FillRectFB, mark_FillRectFB, rchip_FillRect, 0, w, h,
+                 bi->FillRectFB(bi, ri, x, y, w, h, color, mask, format));
     struct RChip *rc = g_rchip;
     UWORD bpp = rchip_format_bpp(format);
     if (rc && ri && ri->Memory && w && h && (bpp != 1 || mask == 0xff) &&
@@ -656,6 +712,7 @@ static void rchip_FillRect(struct BoardInfo *bi, struct RenderInfoChip *ri,
                            ULONG color, UBYTE mask, RGBFTYPE format)
 {
     uint64 t0 = radeon_ticks();
+    note_format(0, "FillRect", format);
     rchip_FillRect_impl(bi, ri, x, y, w, h, color, mask, format);
     if (g_rchip) { g_rchip->slot_ticks[0] += radeon_ticks() - t0; g_rchip->slot_calls[0]++; }
 }
@@ -665,6 +722,9 @@ static void rchip_BlitRect_impl(struct BoardInfo *bi, struct RenderInfoChip *ri,
                            WORD x, WORD y, WORD dx, WORD dy,
                            UWORD w, UWORD h, UBYTE mask)
 {
+    if (ri)
+        OTHER_FORMAT(ri->RGBFormat, BlitRectFB, mark_BlitRectFB, rchip_BlitRect, 1, w, h,
+                     bi->BlitRectFB(bi, ri, x, y, dx, dy, w, h, mask));
     struct RChip *rc = g_rchip;
     UWORD bpp = ri ? rchip_format_bpp(ri->RGBFormat) : 0;
     if (rc && ri && ri->Memory && w && h && (bpp != 1 || mask == 0xff) &&
@@ -683,6 +743,7 @@ static void rchip_BlitRect(struct BoardInfo *bi, struct RenderInfoChip *ri,
                            UWORD w, UWORD h, UBYTE mask)
 {
     uint64 t0 = radeon_ticks();
+    if (ri) note_format(1, "BlitRect", ri->RGBFormat);
     rchip_BlitRect_impl(bi, ri, x, y, dx, dy, w, h, mask);
     if (g_rchip) { g_rchip->slot_ticks[1] += radeon_ticks() - t0; g_rchip->slot_calls[1]++; }
 }
@@ -753,6 +814,8 @@ static void rchip_BlitRectNMC_impl(struct BoardInfo *bi, struct RenderInfoChip *
                               WORD dx, WORD dy, UWORD w, UWORD h,
                               UBYTE opcode, RGBFTYPE format)
 {
+    OTHER_FORMAT(format, BlitRectNoMaskCompleteFB, mark_BlitRectNMCFB, rchip_BlitRectNMC, 2, w, h,
+                 bi->BlitRectNoMaskCompleteFB(bi, src, dst, x, y, dx, dy, w, h, opcode, format));
     struct RChip *rc = g_rchip;
     UBYTE rop = (opcode > 0x0F) ? (UBYTE)(opcode >> 4) : opcode;
     UWORD bpp = rchip_format_bpp(format);
@@ -791,6 +854,7 @@ static void rchip_BlitRectNMC(struct BoardInfo *bi, struct RenderInfoChip *src,
                               UBYTE opcode, RGBFTYPE format)
 {
     uint64 t0 = radeon_ticks();
+    note_format(2, "BlitRectNoMaskComplete", format);
     rchip_BlitRectNMC_impl(bi, src, dst, x, y, dx, dy, w, h, opcode, format);
     if (g_rchip) { g_rchip->slot_ticks[2] += radeon_ticks() - t0; g_rchip->slot_calls[2]++; }
 }
@@ -916,7 +980,7 @@ static BOOL gfx_mono(struct RChip *rc, struct RenderInfoChip *ri, uint32 off, UW
                                               (dm & DM_INVERSVID) != 0, jam2,
                                               gfx_value(fg, bpp), gfx_value(bg, bpp),
                                               compl ? 0x66 : 0xCC);
-    if (!ok) rc->gfx2d = FALSE;
+    if (!ok) gfx_lost(rc);
     else { gfx_arm(rc); accel_note(rc, kind); }
     return ok;
 }
@@ -924,6 +988,8 @@ static BOOL gfx_mono(struct RChip *rc, struct RenderInfoChip *ri, uint32 off, UW
 static void rchip_InvertRect_impl(struct BoardInfo *bi, struct RenderInfoChip *ri,
                              WORD x, WORD y, UWORD w, UWORD h, UBYTE mask, RGBFTYPE format)
 {
+    OTHER_FORMAT(format, InvertRectFB, mark_InvertRectFB, rchip_InvertRect, 3, w, h,
+                 bi->InvertRectFB(bi, ri, x, y, w, h, mask, format));
     struct RChip *rc = g_rchip;
     uint32 off;
     UWORD bpp;
@@ -936,7 +1002,7 @@ static void rchip_InvertRect_impl(struct BoardInfo *bi, struct RenderInfoChip *r
         ok = rc->gfx2d && radeon_si_gfx_fill(&rc->rs, rc->fb_gpu + off, ri->BytesPerRow, bpp,
                                              (uint32)x, (uint32)y, w, h,
                                              gfx_value(color_mask(format), bpp), 0x66);
-        if (!ok) rc->gfx2d = FALSE;
+        if (!ok) gfx_lost(rc);
         else gfx_arm(rc);
         if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
         if (ok) { accel_note(rc, 5); return; }
@@ -952,6 +1018,7 @@ static void rchip_InvertRect(struct BoardInfo *bi, struct RenderInfoChip *ri,
                              WORD x, WORD y, UWORD w, UWORD h, UBYTE mask, RGBFTYPE format)
 {
     uint64 t0 = radeon_ticks();
+    note_format(3, "InvertRect", format);
     rchip_InvertRect_impl(bi, ri, x, y, w, h, mask, format);
     if (g_rchip) { g_rchip->slot_ticks[3] += radeon_ticks() - t0; g_rchip->slot_calls[3]++; }
 }
@@ -961,6 +1028,8 @@ static void rchip_BlitTemplate_impl(struct BoardInfo *bi, struct RenderInfoChip 
                                struct ChipTemplate *t, WORD x, WORD y, UWORD w, UWORD h,
                                UBYTE mask, RGBFTYPE format)
 {
+    OTHER_FORMAT(format, BlitTemplateFB, mark_BlitTemplateFB, rchip_BlitTemplate, 4, w, h,
+                 bi->BlitTemplateFB(bi, ri, t, x, y, w, h, mask, format));
     struct RChip *rc = g_rchip;
     uint32 off;
     UWORD bpp;
@@ -991,6 +1060,7 @@ static void rchip_BlitTemplate(struct BoardInfo *bi, struct RenderInfoChip *ri,
                                UBYTE mask, RGBFTYPE format)
 {
     uint64 t0 = radeon_ticks();
+    note_format(4, "BlitTemplate", format);
     rchip_BlitTemplate_impl(bi, ri, t, x, y, w, h, mask, format);
     if (g_rchip) { g_rchip->slot_ticks[4] += radeon_ticks() - t0; g_rchip->slot_calls[4]++; }
 }
@@ -1000,6 +1070,8 @@ static void rchip_BlitPattern_impl(struct BoardInfo *bi, struct RenderInfoChip *
                               struct ChipPattern *p, WORD x, WORD y, UWORD w, UWORD h,
                               UBYTE mask, RGBFTYPE format)
 {
+    OTHER_FORMAT(format, BlitPatternFB, mark_BlitPatternFB, rchip_BlitPattern, 5, w, h,
+                 bi->BlitPatternFB(bi, ri, p, x, y, w, h, mask, format));
     struct RChip *rc = g_rchip;
     uint32 off;
     UWORD bpp;
@@ -1030,6 +1102,7 @@ static void rchip_BlitPattern(struct BoardInfo *bi, struct RenderInfoChip *ri,
                               UBYTE mask, RGBFTYPE format)
 {
     uint64 t0 = radeon_ticks();
+    note_format(5, "BlitPattern", format);
     rchip_BlitPattern_impl(bi, ri, p, x, y, w, h, mask, format);
     if (g_rchip) { g_rchip->slot_ticks[5] += radeon_ticks() - t0; g_rchip->slot_calls[5]++; }
 }
@@ -1131,10 +1204,11 @@ void rchip_accel_stats(struct RChip *rc, BOOL force)
                       (unsigned long)g.fences, per_n(g.ops, g.fences),
                       (unsigned long)g.doorbells, per_n(g.ops, g.doorbells),
                       (unsigned long)g.forced, (unsigned long)g.trailing);
-                DCHIP("step 5 sync: %lu calls, %lu found nothing to do, %lu waited for the engine%s",
+                DCHIP("step 5 sync: %lu calls, %lu found nothing to do, %lu waited for the engine%s%s",
                       (unsigned long)g.sync_calls, (unsigned long)g.sync_idle,
                       (unsigned long)g.sync_waits,
-                      g.fence_lost ? " -- fence in main memory lost, back in VRAM" : "");
+                      g.fence_lost ? " -- fence in main memory lost, back in VRAM" : "",
+                      g.fence_late ? " -- fence in main memory late (second read), kept" : "");
                 DCHIP("step time (ms): ring space + barrier %lu, state + draw %lu, "
                       "fence + doorbell %lu, waiting %lu",
                       tk_ms(g.t_begin, hz), tk_ms(g.t_emit, hz),
@@ -1228,14 +1302,71 @@ static BOOL comp_format(RGBFTYPE f, uint8 *sel, uint32 *swap)
 
 static ULONG comp_fallback(struct RChip *rc, const char *why)
 {
+    /* 0.60g: each reason goes to the log the first time it occurs, also
+     * after the 24 lines of repeated ones are used up */
+    static const char *seen[32];
+    static uint32 n_seen;
     if (rc) {
         rc->comp_sw++;
-        if (rc->comp_logged < 24) {
+        BOOL first = TRUE;
+        for (uint32 k = 0; k < n_seen; k++)
+            if (seen[k] == why) first = FALSE;
+        if (first && n_seen < 32)
+            seen[n_seen++] = why;
+        if (first)
+            DCHIP("composite: software fallback (%s) -- first time, %lu composite calls so far",
+                  why, (unsigned long)(rc->comp_hw + rc->comp_sw));
+        else if (rc->comp_logged < 24) {
             rc->comp_logged++;
             DCHIP("composite: software fallback (%s)", why);
         }
     }
     return 3;
+}
+
+/* 0.60g: every new kind of composite call goes to the log once: operator,
+ * source/destination format and place (card or main memory), flags,
+ * scaling, mask, vertex array, solid colour */
+static void comp_note_kind(struct RChip *rc, ULONG op, BOOL solid, struct BitMapExtra *src,
+                           struct BitMapExtra *dst, struct BitMapExtra *smask,
+                           const struct TagItem *tags)
+{
+    static uint32 seen[64][2];
+    static uint32 n_seen;
+    uint32 tmp;
+    ULONG flags = tag_val(tags, CT_FLAGS, 0);
+    ULONG scx = tag_val(tags, CT_SCALEX, 0x10000), scy = tag_val(tags, CT_SCALEY, 0x10000);
+    BOOL mask = smask != NULL || tag_find(tags, CT_SRCMASK) != NULL;
+    BOOL va = tag_find(tags, CT_VERTEXARRAY) != NULL;
+    BOOL scaled = scx != 0x10000 || scy != 0x10000;
+    ULONG sf = (!solid && src) ? (ULONG)src->RenderInfo.RGBFormat : 0;
+    ULONG df = dst ? (ULONG)dst->RenderInfo.RGBFormat : 0;
+    ULONG mf = smask ? (ULONG)smask->RenderInfo.RGBFormat : 0;
+    /* place: 0 none, 1 card memory, 2 main memory */
+    uint32 sp = (solid || !src || !src->RenderInfo.Memory) ? 0
+              : rchip_mem_offset(rc, src->RenderInfo.Memory, &tmp) ? 1 : 2;
+    uint32 dp = (!dst || !dst->RenderInfo.Memory) ? 0
+              : rchip_mem_offset(rc, dst->RenderInfo.Memory, &tmp) ? 1 : 2;
+    uint32 k0 = (op & 15) | ((sf & 31) << 4) | ((df & 31) << 9) | ((mf & 31) << 14) |
+                (sp << 19) | (dp << 21) | ((uint32)solid << 23) | ((uint32)mask << 24) |
+                ((uint32)va << 25) | ((uint32)scaled << 26) | ((uint32)(smask == NULL && mask) << 27);
+    uint32 k1 = (uint32)flags;
+    for (uint32 k = 0; k < n_seen; k++)
+        if (seen[k][0] == k0 && seen[k][1] == k1)
+            return;
+    if (n_seen >= 64)
+        return;
+    seen[n_seen][0] = k0;
+    seen[n_seen][1] = k1;
+    n_seen++;
+    static const char *const place[3] = { "-", "card memory", "main memory" };
+    DCHIP("composite: new kind #%lu: op %lu, source %s fmt %lu %lux%lu in %s, destination fmt %lu "
+          "%lux%lu in %s, flags 0x%lx, scale %lu/65536 x %lu/65536, mask %s fmt %lu, vertex array %s",
+          (unsigned long)n_seen, (unsigned long)op, solid ? "solid colour" : "bitmap", sf,
+          (unsigned long)(src && !solid ? src->Width : 0), (unsigned long)(src && !solid ? src->Height : 0),
+          place[sp], df, (unsigned long)(dst ? dst->Width : 0), (unsigned long)(dst ? dst->Height : 0),
+          place[dp], flags, scx, scy,
+          !mask ? "no" : smask ? "bitmap" : "tag without bitmap", mf, va ? "yes" : "no");
 }
 
 #define CT_SRCALPHAX   (CT_BASE + 14)
@@ -1433,14 +1564,18 @@ static ULONG comp_vertices(struct RChip *rc, ULONG op, const struct TagItem *tag
             return comp_fallback(rc, "vertex array with w other than 1 (perspective)");
 
     BOOL mod = (flags & CF_COLOR1MOD) != 0;
-    float ka = 1.0f, kb = 0.0f;
+    /* 0.61: without COMPTAG_SrcAlpha the factor is 1.0, also for
+     * SrcAlphaOverride (RadeonHD 3.7 composite: tag absent -> 1.0f).  Up to
+     * 0.60 the override flag was ignored without the tag, so the alpha
+     * byte of the source decided (Emotion: flags 0x1D, stripes). */
+    float ka = 1.0f, kb = 0.0f, a = 1.0f;
     const struct TagItem *ta = tag_find(tags, CT_SRCALPHA);
     if (ta) {
-        float a = (float)ta->ti_Data * (1.0f / 65536.0f);
+        a = (float)ta->ti_Data * (1.0f / 65536.0f);
         if (a < 0.0f) a = 0.0f;
         if (a > 1.0f) a = 1.0f;
-        if (flags & CF_SRCALPHAOVR) { ka = 0.0f; kb = a; } else ka = a;
     }
+    if (flags & CF_SRCALPHAOVR) { ka = 0.0f; kb = a; } else ka = a;
     /* destination alpha: not on the bitmap shown on the screen (its alpha
      * byte is not kept up), otherwise as graphics.library does it.  0.58b:
      * up to 0.58 every displayable bitmap counted as "no alpha"; SDL2
@@ -1604,6 +1739,7 @@ static ULONG rchip_Composite_impl(struct BoardInfo *bi, ULONG op, APTR sbm, APTR
               src ? src->RenderInfo.BytesPerRow : 0,
               dst ? dst->Width : 0, dst ? dst->Height : 0, dst ? (unsigned long)dst->RenderInfo.RGBFormat : 0,
               dst ? dst->RenderInfo.BytesPerRow : 0);
+    comp_note_kind(rc, op, solid, src, dst, smask, tags);
     if (!dst || (!solid && (!src || src == dst)))
         return comp_fallback(rc, "no source or destination bitmap");
     if (dmask || tag_find(tags, CT_DESTMASK))
@@ -1735,14 +1871,18 @@ static ULONG rchip_Composite_impl(struct BoardInfo *bi, ULONG op, APTR sbm, APTR
     float stepx = 1.0f / scx, stepy = 1.0f / scy;
     BOOL scaled = scxf != 0x10000 || scyf != 0x10000;
     BOOL bil = (flags & CF_FILTER) && scaled;
-    float ka = 1.0f, kb = 0.0f;
+    /* 0.61: without COMPTAG_SrcAlpha the factor is 1.0, also for
+     * SrcAlphaOverride (RadeonHD 3.7 composite: tag absent -> 1.0f).  Up to
+     * 0.60 the override flag was ignored without the tag, so the alpha
+     * byte of the source decided (Emotion: flags 0x1D, stripes). */
+    float ka = 1.0f, kb = 0.0f, a = 1.0f;
     const struct TagItem *ta = tag_find(tags, CT_SRCALPHA);
     if (ta) {
-        float a = (float)ta->ti_Data * (1.0f / 65536.0f);
+        a = (float)ta->ti_Data * (1.0f / 65536.0f);
         if (a < 0.0f) a = 0.0f;
         if (a > 1.0f) a = 1.0f;
-        if (flags & CF_SRCALPHAOVR) { ka = 0.0f; kb = a; } else ka = a;
     }
+    if (flags & CF_SRCALPHAOVR) { ka = 0.0f; kb = a; } else ka = a;
     /* destination alpha: not on the bitmap shown on the screen (its alpha
      * byte is not kept up), otherwise as graphics.library does it.  0.58b:
      * up to 0.58 every displayable bitmap counted as "no alpha"; SDL2
@@ -2265,6 +2405,55 @@ static void rchip_diag(struct RChip *rc)
     DCHIP("diag: --- end ---");
 }
 
+/* DMA0 ring set up and started: cayman_dma_stop(), then cayman_dma_resume()
+ * (0.61: own function, also after a GPU reset) */
+static void dma_resume(struct RChip *rc)
+{
+    struct RadeonState *rs = &rc->rs;
+    rc->ring_cpu = (volatile uint32 *)(rc->vram_cpu + rc->res_off + RES_RING);
+    uint64 ring_gpu = rc->res_gpu + RES_RING;
+    uint64 wb_gpu   = rc->res_gpu + RES_TEST + 0xff0;
+    for (int i = 0; i < RING_DW; i++)
+        rc->ring_cpu[i] = DMA_PACKET(DMA_PACKET_NOP, 0, 0, 0, 0);
+
+    rad_wreg32(rs, DMA_RB_CNTL, rad_rreg32(rs, DMA_RB_CNTL) & ~DMA_RB_ENABLE);
+    rad_wreg32(rs, DMA_SEM_INCOMPLETE_TIMER_CNTL, 0);
+    rad_wreg32(rs, DMA_SEM_WAIT_FAIL_TIMER_CNTL, 0);
+    uint32 rb_cntl = (12u << 1) /* log2(4096 dwords) */
+                   | DMA_RB_SWAP_ENABLE | DMA_RPTR_WRITEBACK_SWAP_ENABLE;
+    rad_wreg32(rs, DMA_RB_CNTL, rb_cntl);
+    rad_wreg32(rs, DMA_RB_RPTR, 0);
+    rad_wreg32(rs, DMA_RB_WPTR, 0);
+    rad_wreg32(rs, DMA_RB_RPTR_ADDR_HI, (uint32)(wb_gpu >> 32) & 0xff);
+    rad_wreg32(rs, DMA_RB_RPTR_ADDR_LO, (uint32)wb_gpu & 0xfffffffcu);
+    rad_wreg32(rs, DMA_RB_BASE, (uint32)(ring_gpu >> 8));
+    rad_wreg32(rs, DMA_IB_CNTL, DMA_IB_ENABLE | CMD_VMID_FORCE | DMA_IB_SWAP_ENABLE);
+    rad_wreg32(rs, DMA_CNTL, rad_rreg32(rs, DMA_CNTL) & ~CTXEMPTY_INT_ENABLE);
+    rc->ring_wptr = 0;
+    rc->ring_pending = 0;
+    rc->ring_busy = FALSE;
+    rc->ring_rptr_seen = 0;
+    rad_wreg32(rs, DMA_RB_WPTR, 0);
+    rad_wreg32(rs, DMA_RB_CNTL, rb_cntl | DMA_RB_ENABLE);
+    rc->accel = TRUE;
+}
+
+/* 0.61: after a GPU reset that included the DMA engine (SOFT_RESET_DMA);
+ * the caller holds accel_mutex.  Linux radeon_gpu_reset -> radeon_resume
+ * -> cayman_dma_resume, then the ring tests. */
+void rchip_accel_dma_restart(struct RChip *rc)
+{
+    if (!rc->accel_mutex)                  /* DMA was never started */
+        return;
+    dma_resume(rc);
+    if (!dma_selftest(rc)) {
+        DCHIP("gfx reset: DMA engine self-test failed -- DMA engine off");
+        dma_stop(rc);
+        return;
+    }
+    DCHIP("gfx reset: DMA engine running again");
+}
+
 /* Called from HardwareInit after the BoardInfo vtable is filled.
  * res_off: offset of the reserved block in board memory. */
 void rchip_accel_init(struct RChip *rc, struct BoardInfo *bi)
@@ -2293,33 +2482,7 @@ void rchip_accel_init(struct RChip *rc, struct BoardInfo *bi)
         return;
     }
 
-    rc->ring_cpu = (volatile uint32 *)(rc->vram_cpu + rc->res_off + RES_RING);
-    uint64 ring_gpu = rc->res_gpu + RES_RING;
-    uint64 wb_gpu   = rc->res_gpu + RES_TEST + 0xff0;
-    for (int i = 0; i < RING_DW; i++)
-        rc->ring_cpu[i] = DMA_PACKET(DMA_PACKET_NOP, 0, 0, 0, 0);
-
-    /* cayman_dma_stop() for DMA0, then cayman_dma_resume() */
-    rad_wreg32(rs, DMA_RB_CNTL, rad_rreg32(rs, DMA_RB_CNTL) & ~DMA_RB_ENABLE);
-    rad_wreg32(rs, DMA_SEM_INCOMPLETE_TIMER_CNTL, 0);
-    rad_wreg32(rs, DMA_SEM_WAIT_FAIL_TIMER_CNTL, 0);
-    uint32 rb_cntl = (12u << 1) /* log2(4096 dwords) */
-                   | DMA_RB_SWAP_ENABLE | DMA_RPTR_WRITEBACK_SWAP_ENABLE;
-    rad_wreg32(rs, DMA_RB_CNTL, rb_cntl);
-    rad_wreg32(rs, DMA_RB_RPTR, 0);
-    rad_wreg32(rs, DMA_RB_WPTR, 0);
-    rad_wreg32(rs, DMA_RB_RPTR_ADDR_HI, (uint32)(wb_gpu >> 32) & 0xff);
-    rad_wreg32(rs, DMA_RB_RPTR_ADDR_LO, (uint32)wb_gpu & 0xfffffffcu);
-    rad_wreg32(rs, DMA_RB_BASE, (uint32)(ring_gpu >> 8));
-    rad_wreg32(rs, DMA_IB_CNTL, DMA_IB_ENABLE | CMD_VMID_FORCE | DMA_IB_SWAP_ENABLE);
-    rad_wreg32(rs, DMA_CNTL, rad_rreg32(rs, DMA_CNTL) & ~CTXEMPTY_INT_ENABLE);
-    rc->ring_wptr = 0;
-    rc->ring_pending = 0;
-    rc->ring_busy = FALSE;
-    rc->ring_rptr_seen = 0;
-    rad_wreg32(rs, DMA_RB_WPTR, 0);
-    rad_wreg32(rs, DMA_RB_CNTL, rb_cntl | DMA_RB_ENABLE);
-    rc->accel = TRUE;
+    dma_resume(rc);
 
     if (!dma_selftest(rc)) {
         DCHIP("accel: DMA self-test failed -- graphics.library draws");

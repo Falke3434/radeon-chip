@@ -381,6 +381,16 @@ static void reap(void)
     }
 }
 
+/* 0.60h test switch (ENV:radeon.chip/rm_vram = off): heap 4 is not used,
+ * those buffers go to the GTT (heap 2) -- RadeonHD.chip gives mesa.library
+ * every buffer CPU-visible in main memory (radeon_probe stage 0 under it) */
+static volatile BOOL g_rm_vram = TRUE;
+
+void rchip_rm_set_vram(BOOL on)
+{
+    g_rm_vram = on;
+}
+
 static struct rm_buf *buf_new(uint32 size, uint32 log2_align, uint32 flags)
 {
     /* RadeonHD.chip 3.7 (0x0109EBE8): preference lists by the flags */
@@ -397,7 +407,7 @@ static struct rm_buf *buf_new(uint32 size, uint32 log2_align, uint32 flags)
     b->magic = RM_MAGIC_BUF;
     b->size = size;
     for (; *l; l++)
-        if (*l != 3 && heap_alloc(b, *l, size, align)) {
+        if (*l != 3 && heap_alloc(b, (*l == 4 && !g_rm_vram) ? 2 : *l, size, align)) {
             M.rc->rm_bufs++;
             return b;
         }
@@ -580,6 +590,24 @@ static void log_alloc_fail(uint32 size, uint32 log2_align, uint32 flags)
           (unsigned long)(IEXEC->AvailMem(MEMF_SHARED) >> 20));
 }
 
+/* 0.60g: each new pair (flags, heap the buffer got) goes to the log once */
+static void log_alloc_kind(uint32 size, uint32 flags, uint32 heap)
+{
+    static uint32 seen[64];
+    static uint32 n_seen;
+    uint32 key = (flags << 4) | (heap & 15);
+    for (uint32 k = 0; k < n_seen; k++)
+        if (seen[k] == key)
+            return;
+    if (n_seen >= 64)
+        return;
+    seen[n_seen++] = key;
+    DCHIP("rm: AllocBuffer flags 0x%lx (first one %lu bytes) -> heap %lu (%s)", (unsigned long)flags,
+          (unsigned long)size, (unsigned long)heap,
+          heap == 1 ? "main memory, CPU only" : heap == 2 ? "GTT, CPU and GPU"
+          : heap == 4 ? "card memory behind the CPU aperture, GPU only" : "?");
+}
+
 static struct rm_buf *ctx_alloc(struct rm_ctx *c, uint32 size, uint32 log2_align, uint32 flags)
 {
     if (!CTX_OK(c)) return NULL;
@@ -604,7 +632,8 @@ static struct rm_buf *ctx_alloc(struct rm_ctx *c, uint32 size, uint32 log2_align
     if (!b) {
         M.rc->rm_fails++;
         log_alloc_fail(size, log2_align, flags);
-    }
+    } else
+        log_alloc_kind(size, flags, b->heap);
     rchip_rm_info();
     IEXEC->ReleaseSemaphore(&M.sem);
     return b;
@@ -626,9 +655,26 @@ static struct rm_view *ctx_lockview(struct rm_ctx *c, struct rm_buf *b, uint32 f
 {
     if (!CTX_OK(c) || !b || b->magic != RM_MAGIC_BUF) return NULL;
     BOOL cpu = (flags & 3) != 0, gpu = (flags & 12) != 0;
-    if (cpu == gpu) return NULL;
-    if (cpu && !b->cpu) return NULL;
-    if (gpu && !b->gpu_hi && !b->gpu_lo) return NULL;
+    const char *why = cpu == gpu ? "flags ask for neither or both views"
+                    : (cpu && !b->cpu) ? "CPU view of a buffer the CPU cannot reach"
+                    : (gpu && !b->gpu_hi && !b->gpu_lo) ? "GPU view of a buffer without GPU address"
+                    : NULL;
+    if (why) {
+        /* 0.60g: each refused combination once, then every 256th */
+        static uint32 seen[16], n_seen, n_refused;
+        uint32 key = (flags << 8) | (b->heap & 255);
+        BOOL first = TRUE;
+        n_refused++;
+        for (uint32 k = 0; k < n_seen; k++)
+            if (seen[k] == key) first = FALSE;
+        if (first && n_seen < 16)
+            seen[n_seen++] = key;
+        if (first || !(n_refused & 255))
+            DCHIP("rm: LockView flags %lu refused for a buffer in heap %lu (%lu bytes): %s "
+                  "(%lu refused so far)", (unsigned long)flags, (unsigned long)b->heap,
+                  (unsigned long)b->size, why, (unsigned long)n_refused);
+        return NULL;
+    }
     struct rm_view *v = (struct rm_view *)IEXEC->AllocVecTags(sizeof(*v), AVT_Type, MEMF_SHARED,
                                                             AVT_ClearWithValue, 0, TAG_DONE);
     if (!v) return NULL;
@@ -689,8 +735,37 @@ static void ctx_untrack(struct rm_ctx *c, struct rm_track *t, ULONG x)
     if (CTX_OK(c) && t) IEXEC->FreeVec(t);
 }
 
-static ULONG ctx_fail(void)  { return 0; }
-static LONG  ctx_fail1(void) { return -1; }
+/* 0.60g: the methods radeon.chip does not implement report their calls
+ * (the first 8 of each, then every 256th) with the first eight arguments
+ * (r3..r10); they return what they returned before (0, the copies -1) */
+static uint32 g_stub_calls[8];
+
+static void stub_log(uint32 k, const char *what, LONG ret, ULONG a0, ULONG a1, ULONG a2, ULONG a3,
+                     ULONG a4, ULONG a5, ULONG a6, ULONG a7)
+{
+    uint32 n = ++g_stub_calls[k];
+    if (n > 8 && (n & 255))
+        return;
+    DCHIP("rm: %s called (#%lu): 0x%08lx 0x%08lx 0x%08lx 0x%08lx 0x%08lx 0x%08lx 0x%08lx 0x%08lx "
+          "-- not implemented, returns %ld", what, (unsigned long)n, a0, a1, a2, a3, a4, a5, a6, a7,
+          (long)ret);
+}
+
+#define RM_STUB(fn, k, what, ret)                                                         \
+    static LONG fn(ULONG a0, ULONG a1, ULONG a2, ULONG a3, ULONG a4, ULONG a5, ULONG a6,  \
+                   ULONG a7)                                                              \
+    {                                                                                     \
+        stub_log(k, what, ret, a0, a1, a2, a3, a4, a5, a6, a7);                           \
+        return ret;                                                                       \
+    }
+RM_STUB(ctx_stub24,  0, "+24 SubmitBufferDirect", 0)
+RM_STUB(ctx_stub84,  1, "+84", 0)
+RM_STUB(ctx_stub88,  2, "+88", 0)
+RM_STUB(ctx_stub100, 3, "+100", 0)
+RM_STUB(ctx_copy_to, 4, "+104 copy to VRAM", -1)
+RM_STUB(ctx_copy_from, 5, "+108 copy from VRAM", -1)
+RM_STUB(ctx_stub112, 6, "+112", 0)
+RM_STUB(ctx_stub116, 7, "+116", 0)
 
 /* ---- resource methods --------------------------------------------------- */
 static ULONG res_version(struct rm_res *r) { return r ? r->version : 0; }
@@ -705,7 +780,7 @@ static struct rm_ctx *res_open(struct rm_res *r, APTR bm_or_name, ULONG flags)
     APTR *f = c->fn;                   /* index = (offset - 16) / 4 */
     f[0]  = (APTR)ctx_api;             /* +16 */
     f[1]  = (APTR)ctx_chipset;         /* +20 */
-    f[2]  = (APTR)ctx_fail;            /* +24 SubmitBufferDirect */
+    f[2]  = (APTR)ctx_stub24;            /* +24 SubmitBufferDirect */
     f[3]  = (APTR)ctx_getib;           /* +28 */
     f[4]  = (APTR)ctx_ibaddr;          /* +32 */
     f[5]  = (APTR)ctx_submit;          /* +36 */
@@ -720,15 +795,15 @@ static struct rm_ctx *res_open(struct rm_res *r, APTR bm_or_name, ULONG flags)
     f[14] = (APTR)ctx_free;            /* +72 */
     f[15] = (APTR)ctx_lockview;        /* +76 */
     f[16] = (APTR)ctx_unlockview;      /* +80 */
-    f[17] = (APTR)ctx_fail;            /* +84 */
-    f[18] = (APTR)ctx_fail;            /* +88 */
+    f[17] = (APTR)ctx_stub84;            /* +84 */
+    f[18] = (APTR)ctx_stub88;            /* +88 */
     f[19] = (APTR)ctx_track;           /* +92 */
     f[20] = (APTR)ctx_untrack;         /* +96 */
-    f[21] = (APTR)ctx_fail;            /* +100 */
-    f[22] = (APTR)ctx_fail1;           /* +104 copy to VRAM */
-    f[23] = (APTR)ctx_fail1;           /* +108 copy from VRAM */
-    f[24] = (APTR)ctx_fail;            /* +112 */
-    f[25] = (APTR)ctx_fail;            /* +116 */
+    f[21] = (APTR)ctx_stub100;            /* +100 */
+    f[22] = (APTR)ctx_copy_to;           /* +104 copy to VRAM */
+    f[23] = (APTR)ctx_copy_from;           /* +108 copy from VRAM */
+    f[24] = (APTR)ctx_stub112;            /* +112 */
+    f[25] = (APTR)ctx_stub116;            /* +116 */
     f[26] = (APTR)ctx_cardname;        /* +120 */
     c->board = M.rc;
     c->api = 1;
