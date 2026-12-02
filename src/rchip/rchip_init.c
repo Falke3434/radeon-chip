@@ -236,6 +236,9 @@ BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc)
 
     rchip_modes_init(rc, bi);
     rchip_info_publish(rc);
+    /* 0.62: audio diagnosis (PCI function, HDA controller + codec,
+     * display side), after the output is known (rchip_audio.c) */
+    rchip_audio_report(rc);
     /* 0.60b: as at the end of Linux radeon_modeset_init(): DPM late init
      * and first power state before any mode set */
     rchip_dpm_late(rc);

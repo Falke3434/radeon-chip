@@ -302,6 +302,13 @@ BOOL   radeon_pci_attach(struct RadeonState *rs, struct PCIDevice *dev);
  * graphics.library is up. */
 struct PCIDevice *radeon_pci_find_gpu(struct PCIIFace *IPCI, uint16 want_device);
 void   radeon_pci_close(struct RadeonState *rs);
+/* 0.62: hda (may be NULL) is called with the HD Audio function and its
+ * register BAR before it is released -- radeon.chip queries the
+ * controller and codec there (rchip_audio.c); the probe passes NULL and
+ * stays read only */
+typedef void (*radeon_hda_hook)(struct RadeonState *rs, struct PCIDevice *dev,
+                                uint32 base, uint32 size);
+void   radeon_pci_audio_report(struct RadeonState *rs, radeon_hda_hook hda); /* 0.62: HD Audio function */
 const struct RadeonIdEntry *radeon_id_lookup(uint16 device);
 enum RadeonFamily radeon_family_of_chip(enum radeon_family chip);
 const char *radeon_chip_name(enum radeon_family chip);
@@ -385,6 +392,7 @@ BOOL   radeon_kms_mode_valid(const struct radeon_mode *m);
 BOOL   radeon_kms_dpms(struct RadeonState *rs, BOOL on);   /* 0.61: DPMS on / off */
 BOOL   radeon_kms_active(void);                            /* 0.61: a mode of this driver is set */
 BOOL   radeon_kms_hpd_check(struct RadeonState *rs);      /* 0.61: TRUE = output changed */
+int    radeon_kms_dig_encoder(void);                    /* 0.62: DIG of the output, -1 none */
 /* Highest pixel clock of the output with its monitor, kHz (0 = unknown). */
 uint32 radeon_kms_max_clock(void);
 

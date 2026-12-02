@@ -198,6 +198,78 @@ besteht den Selbsttest; möglicherweise werden auch Füllen/Kopieren schneller
 (gleiche Caches/Kanalverteilung). Nicht bewiesen, bis es auf der Karte läuft.
 Alte Einträge 0.34 ff. unverändert.
 
+**0.62 -- Diagnose für HDMI-Ton (nur Log, kein anderes Verhalten).**
+Ergänzung (noch ungetestet auf der Karte): vollständige Ton-Diagnose, Anzeige-Seite und
+HD-Audio-Codec, damit jedes Log den ganzen Ton-Zustand enthält.
+- EDID: die Ton-Angaben des CEA-Blocks ins Log (`kms: audio: ...`), nach
+  Linux drm_edid.c: Basic Audio, jeder Short Audio Descriptor (Format,
+  Kanäle, Abtastraten, Bit-Tiefe), Lautsprecher-Belegung, HDMI-VSDB mit
+  physischer Adresse und Latenzen. Beim Start und nach einem
+  Anschlusswechsel. Analoge Ausgänge und DVI-Monitore ohne CEA-Block melden
+  „kein Ton“.
+- PCI: die HD-Audio-Funktion der Karte (Klasse 0403, ATI) wird gesucht und
+  ins Log geschrieben (`audio: ...`): IDs, Name, Steckplatz (gleicher wie die
+  GPU oder eigener, z. B. QEMU ohne multifunction=on), Subsystem, Command-
+  Register, BAR0 mit Größe, Interruptleitung/-pin. Nur
+  Konfigurationsraum gelesen. Auch im Bericht von radeon_probe.
+- Anzeige-Seite (neu rchip_audio.c, nur radeon.chip), nach Linux dce6_afmt.c /
+  evergreen_hdmi.c: Audio-Endpunkte („AZ pins“, DCE6: 6, Oland 2, DCE8 7/3)
+  über AZ_F0_CODEC_ENDPOINT_INDEX/DATA – Anschlussart, Ton an/aus, Senke auf
+  HDMI/DP, Lautsprecher, Lipsync, HBR, alle belegten Audio-Deskriptoren,
+  Sink-Info mit Name. Nur das Index-Register wird geschrieben. Audio-Takt
+  (DCCG Audio DTO). Jeder DIG/AFMT-Block: Modus (DVI/HDMI/DP), an/aus, Crtc,
+  Ton-Quelle (AZ pin), HDMI-Control/Status, Audio-Pakete, ACR mit N/CTS für
+  32/44,1/48 kHz, Infoframes, AV-Mute. Beim Start und einmal nach dem ersten
+  Modus-Wechsel; der Block des Monitors ist markiert
+  (`radeon_kms_dig_encoder`).
+- HD-Audio-Seite (nur radeon.chip; radeon_probe bleibt nur lesend):
+  Register des Controllers (Version, GCAP mit Stream-Zahlen, GCTL,
+  STATESTS, Interrupts, CORB/RIRB). Ist der Controller frei (keine
+  Befehlsringe, keine Interrupts an), wird er wie Linux azx_init_chip()
+  aus dem Reset geholt, die Befehlsringe CORB/RIRB werden gestartet (eine
+  Seite Speicher, gepollt, ohne Interrupt), bei keiner Antwort das
+  Immediate-Command-Interface versucht. Abgefragt werden nur GET-Befehle:
+  Codec-Hersteller/Revision, Funktionsgruppe (Abtastraten, Bit-Tiefen,
+  Formate), jedes Widget: Konverter (Stream/Kanal, digital an/aus), Pins
+  (HDMI/DP, Pin-Config-Default, Pin-Sense mit Monitor/ELD gültig),
+  Verbindungslisten. Danach Ringe gestoppt, Speicher frei, war der
+  Controller im Reset, wird er wieder in den Reset gesetzt; Bus-Master-Bit
+  wie vorgefunden. Wird er schon benutzt: nur Register gelesen.
+- Ton-Prüfung der PCI-Funktion jetzt am Ende von InitCard (vorher früh),
+  damit alle Ton-Zeilen zusammen stehen.
+- EDID-Log: doppeltes Leerzeichen bei den Bit-Tiefen weg; bei AC-3, MPEG,
+  MP3, AAC, DTS, ATRAC steht jetzt „max N kbit/s“ (Byte 3 × 8).
+- Ton über HDMI und DisplayPort, Anzeige-Seite wie Linux (radeon_audio.c,
+  dce6_afmt.c, evergreen_hdmi.c; DCE6 und DCE8, noch ungetestet): Ein
+  HDMI-Monitor (HDMI-VSDB, auch an DVI- oder DP-Buchse mit Adapter) bekommt den
+  HDMI-Encoder-Modus statt DVI (atombios_get_encoder_mode mit radeon.audio =
+  auto), PLL mit HDMI-24-bpp-Angabe. Beim Start alle Audio-Pins aus
+  (radeon_audio_init); meldet der Monitor Ton (Basic Audio oder
+  Audio-Datenblock), wird ein freier Pin eingeschaltet (radeon_audio_detect),
+  sonst bleibt er aus. Ton-Daten fließen nur im HDMI- oder DP-Modus; ein
+  DVI-Monitor ohne HDMI-VSDB bleibt im DVI-Modus (wie Linux).
+  HDMI-Moduswechsel (radeon_audio_hdmi_mode_set): AV-Mute, Lautsprecher, SADs,
+  Latenz in den Pin, Audio-Takt (DTO0 = 24 MHz / Pixeltakt), VBI/GC-Pakete,
+  Farbtiefe, ACR (N/CTS aus der Linux-Tabelle bzw. berechnet), Audio-Pakete,
+  Pin-Auswahl, AVI-Infoframe, Mute aus; ohne Ton nur Farbtiefe und
+  AVI-Infoframe. DisplayPort mit Ton (radeon_audio_dp_mode_set): Lautsprecher
+  (DP), SADs, Latenz, DTO1 aus dem VCO des Anzeigetakts (vco_freq wie
+  radeon_atom_get_clock_info), Audio-Pakete, Pin, AVI-Infoframe. Encoder an/aus:
+  evergreen_hdmi_enable bzw. evergreen_dp_enable (Secondary Stream).
+  AVI-Infoframe wie drm_hdmi_avi_infoframe_from_display_mode mit der
+  CEA-Modustabelle aus drm_edid.c (include/radeon/radeon_cea_modes.h, erzeugt
+  von tools/cea_gen.py). DCE4/5 bleiben im DVI-Modus (dort noch kein Ton).
+  Auf der Karte bestätigt (Log 0.62.2, R9 270X am HDMI-TV): DIG5 im HDMI-Modus,
+  AZ-Pin 0 an mit HDMI-Senke, Lautsprecher und SADs aus der EDID (LPCM, AC-3
+  6 Kanäle 640 kbit/s), DTO 24000/Pixeltakt, ACR N/CTS für 640x480 und
+  1920x1080 wie Linux, AVI- und Audio-Infoframe gesendet (VIC 1 4:3, VIC 16
+  16:9), Samples freigegeben; Bild unverändert. Hörbarer Ton braucht noch die
+  HD-Audio-Seite (Controller liest nur Nullen, vermutlich D3 -- ein
+  AHI-Treiber muss die Funktion wie Linux auf D0 setzen).
+- Ton-Diagnose: ACR „auto send“ richtig angezeigt, AFMT-Status als
+  „Audio-Stream vom HD-Audio-Controller“ benannt, vor dem ersten
+  Moduswechsel „no DIG assigned yet“ statt „DIG-1“.
+
 **0.61 -- Aus dem Vergleich mit RadeonHD 3.7: SrcAlpha, Golden Registers, DPMS, PEX-Brücke, Monitor-Prüfung, GPU-Reset, VBlank-Interrupt.**
 Auf der Karte bestätigt (QEMU, R9 270X): Emotion ohne Streifen, Golden Registers wie Linux
 (Probe: übrige Unterschiede von si_gpu_init, Index-Paar PCIE_INDEX/DATA, 28-Bit-Register),

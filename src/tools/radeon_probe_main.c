@@ -140,6 +140,7 @@ int main(int argc, char **argv)
         printf("mode: shared (card in use by another driver), read-only\n");
     else
         printf("mode: exclusive\n");
+    radeon_pci_audio_report(&rs, NULL);       /* 0.62: HD Audio function, read only */
 
     if (do_post) {
         if (rs.shared)

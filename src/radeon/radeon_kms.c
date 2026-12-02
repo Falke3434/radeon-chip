@@ -54,6 +54,7 @@ BOOL radeon_kms_dpms(struct RadeonState *rs, BOOL on) { (void)rs; (void)on; retu
 BOOL radeon_kms_active(void) { return FALSE; }
 BOOL radeon_kms_hpd_check(struct RadeonState *rs) { (void)rs; return FALSE; }
 uint32 radeon_kms_max_clock(void) { return 0; }
+int radeon_kms_dig_encoder(void) { return -1; }
 
 #else /* RADEON_HAVE_ATOM */
 
@@ -226,6 +227,9 @@ static struct {
     BOOL                 digital;
     uint16               active_device;
     BOOL                 is_hdmi;           /* monitor: HDMI VSDB in EDID */
+    BOOL                 has_audio;         /* 0.62: monitor reports audio */
+    uint32               vco_freq;          /* 0.62: 10 kHz, DP audio DTO  */
+    int                  audio_pin;         /* 0.62: AZ pin in use, -1 none */
     int                  dp_sink_type;      /* CONNECTOR_OBJECT_ID_*      */
     uint8                dpcd[DP_RECEIVER_CAP_SIZE];
     uint32               dp_clock;          /* kHz                        */
@@ -572,6 +576,13 @@ static BOOL get_clock_info(void)
     K.max_pixel_clock = le16_to_cpu(fw->info.usMaxPixelClock);
     if (K.max_pixel_clock == 0)
         K.max_pixel_clock = 40000;
+    /* 0.62: rdev->clock.vco_freq (DCE4.1 APUs are not in the ID table) */
+    if (IS_DCE8)
+        K.vco_freq = le32_to_cpu(fw->info_22.ulGPUPLL_OutputFreq);
+    else
+        K.vco_freq = K.default_dispclk;
+    if (K.vco_freq == 0)
+        K.vco_freq = 360000;            /* 3.6 GHz */
     return TRUE;
 }
 
@@ -918,6 +929,102 @@ static BOOL edid_is_hdmi(void)
     return FALSE;
 }
 
+/* 0.62: audio capabilities of the monitor from the CEA extension block,
+ * read only, for the log (and later the ELD of HDMI audio).  The parsing
+ * follows Linux drm_edid.c: basic audio (cea byte 3 bit 6,
+ * drm_detect_monitor_audio), Short Audio Descriptors of the audio data
+ * block (tag 1, drm_edid_to_sad), speaker allocation (tag 4,
+ * drm_edid_to_speaker_allocation), latency fields of the HDMI VSDB
+ * (drm_parse_hdmi_vsdb_audio).  Nothing is written to the card. */
+static const char *const sad_fmt[16] = {
+    "reserved", "LPCM", "AC-3", "MPEG-1", "MP3", "MPEG-2", "AAC-LC", "DTS",
+    "ATRAC", "DSD", "E-AC-3", "DTS-HD", "Dolby TrueHD (MAT)", "DST", "WMA Pro", "extended"
+};
+
+static void edid_audio_log(void)
+{
+    const uint8 *e;
+    int d, i, n_sad = 0;
+    BOOL spk = FALSE, lat = FALSE;
+
+    if (!K.digital) {
+        DRAD("kms: audio: analog output -- no audio over this connector");
+        return;
+    }
+    if (K.edid_blocks < 2 || K.edid[128] != 0x02) {
+        DRAD("kms: audio: no CEA extension block in the EDID -- the monitor reports no audio");
+        return;
+    }
+    e = K.edid + 128;
+    d = e[2];
+    DRAD("kms: audio: CEA block revision %u, basic audio %s%s", (unsigned)e[1],
+         (e[3] & 0x40) ? "yes (2-channel LPCM)" : "no",
+         K.is_hdmi ? ", HDMI monitor (audio possible over this connector)"
+                   : ", no HDMI VSDB (DVI sink: no audio over the cable)");
+    if (d < 4 || d > 127)
+        return;
+    for (i = 4; i < d; ) {
+        int tag = e[i] >> 5, len = e[i] & 0x1f;
+        const uint8 *p = e + i + 1;
+        if (i + len >= d)
+            break;
+        if (tag == 1) {                                 /* audio data block */
+            for (int k = 0; k + 2 < len; k += 3) {
+                unsigned fmt = (p[k] >> 3) & 0x0f, ch = (p[k] & 0x07) + 1;
+                unsigned r = p[k + 1];
+                n_sad++;
+                if (fmt == 1)
+                    DRAD("kms: audio:   SAD %d: %s, up to %u channels, rates%s%s%s%s%s%s%s kHz,%s%s%s bit",
+                         n_sad, sad_fmt[fmt], ch,
+                         (r & 0x01) ? " 32" : "", (r & 0x02) ? " 44.1" : "", (r & 0x04) ? " 48" : "",
+                         (r & 0x08) ? " 88.2" : "", (r & 0x10) ? " 96" : "",
+                         (r & 0x20) ? " 176.4" : "", (r & 0x40) ? " 192" : "",
+                         (p[k + 2] & 1) ? " 16" : "", (p[k + 2] & 2) ? " 20" : "",
+                         (p[k + 2] & 4) ? " 24" : "");
+                else if (fmt >= 2 && fmt <= 8)          /* byte 3: max bit rate / 8 kbit/s */
+                    DRAD("kms: audio:   SAD %d: %s, up to %u channels, rates%s%s%s%s%s%s%s kHz, max %u kbit/s",
+                         n_sad, sad_fmt[fmt], ch,
+                         (r & 0x01) ? " 32" : "", (r & 0x02) ? " 44.1" : "", (r & 0x04) ? " 48" : "",
+                         (r & 0x08) ? " 88.2" : "", (r & 0x10) ? " 96" : "",
+                         (r & 0x20) ? " 176.4" : "", (r & 0x40) ? " 192" : "",
+                         (unsigned)p[k + 2] * 8);
+                else
+                    DRAD("kms: audio:   SAD %d: %s, up to %u channels, rates%s%s%s%s%s%s%s kHz, byte 3 = 0x%02x",
+                         n_sad, sad_fmt[fmt], ch,
+                         (r & 0x01) ? " 32" : "", (r & 0x02) ? " 44.1" : "", (r & 0x04) ? " 48" : "",
+                         (r & 0x08) ? " 88.2" : "", (r & 0x10) ? " 96" : "",
+                         (r & 0x20) ? " 176.4" : "", (r & 0x40) ? " 192" : "",
+                         (unsigned)p[k + 2]);
+            }
+        } else if (tag == 4 && len >= 1) {             /* speaker allocation */
+            unsigned a = p[0], b = len >= 2 ? p[1] : 0;
+            spk = TRUE;
+            DRAD("kms: audio:   speakers:%s%s%s%s%s%s%s%s%s%s%s",
+                 (a & 0x01) ? " FL/FR" : "", (a & 0x02) ? " LFE" : "", (a & 0x04) ? " FC" : "",
+                 (a & 0x08) ? " RL/RR" : "", (a & 0x10) ? " RC" : "", (a & 0x20) ? " FLC/FRC" : "",
+                 (a & 0x40) ? " RLC/RRC" : "", (a & 0x80) ? " FLW/FRW" : "",
+                 (b & 0x01) ? " FLH/FRH" : "", (b & 0x02) ? " TC" : "", (b & 0x04) ? " FCH" : "");
+        } else if (tag == 3 && len >= 8 && p[0] == 0x03 && p[1] == 0x0c && p[2] == 0x00) {
+            /* HDMI VSDB: physical address, flags, max TMDS, latency */
+            DRAD("kms: audio:   HDMI VSDB: physical address %u.%u.%u.%u%s",
+                 (unsigned)(p[3] >> 4), (unsigned)(p[3] & 15), (unsigned)(p[4] >> 4),
+                 (unsigned)(p[4] & 15), (p[5] & 0x80) ? ", supports AI (ACP/ISRC packets)" : "");
+            if (len >= 10 && (p[7] & 0x80)) {
+                unsigned v = p[8], au = p[9];
+                lat = TRUE;
+                DRAD("kms: audio:   latency: video %u, audio %u (value v means (v - 1) x 2 ms; 0 unknown, 255 not supported)",
+                     v, au);
+                if (v && v != 255 && au && au != 255)
+                    DRAD("kms: audio:   latency in ms: video %u, audio %u", (v - 1) * 2, (au - 1) * 2);
+            }
+        }
+        i += len + 1;
+    }
+    DRAD("kms: audio: %d short audio descriptor(s)%s%s", n_sad,
+         spk ? "" : ", no speaker allocation block",
+         lat ? "" : ", no latency fields");
+}
+
 /* ---------------------------------------------------------------------
  * Modes
  * --------------------------------------------------------------------- */
@@ -1131,18 +1238,31 @@ static BOOL enc_is_dac(const struct kms_encoder *e)
            e->id == ENCODER_OBJECT_ID_INTERNAL_KLDSCP_DAC2;
 }
 
-/* atombios_get_encoder_mode() with radeon_audio = 0 */
+/* 0.62: HDMI audio is implemented for DCE6 and DCE8 (Linux dce6_*_funcs);
+ * DCE4/5 keep the DVI encoder mode as before (no audio there yet). */
+static BOOL hdmi_audio_dce(void)
+{
+    return IS_DCE6;
+}
+
+/* atombios_get_encoder_mode() with radeon_audio = -1 (auto, the Linux
+ * default) and the connector audio property RADEON_AUDIO_AUTO: an HDMI
+ * monitor (HDMI VSDB in the EDID, display_info.is_hdmi) gets the HDMI
+ * encoder mode -- on DCE6/DCE8 only, see hdmi_audio_dce(). */
 static int get_encoder_mode(void)
 {
+    BOOL hdmi = K.is_hdmi && hdmi_audio_dce();
     switch (cur_con()->type) {
     case KC_DVII:
     case KC_HDMIB:
+        if (hdmi)
+            return ATOM_ENCODER_MODE_HDMI;
         return K.digital ? ATOM_ENCODER_MODE_DVI : ATOM_ENCODER_MODE_CRT;
     case KC_DP:
         if (K.dp_sink_type == CONNECTOR_OBJECT_ID_DISPLAYPORT ||
             K.dp_sink_type == CONNECTOR_OBJECT_ID_eDP)
             return ATOM_ENCODER_MODE_DP;
-        return ATOM_ENCODER_MODE_DVI;
+        return hdmi ? ATOM_ENCODER_MODE_HDMI : ATOM_ENCODER_MODE_DVI;
     case KC_EDP:
         return ATOM_ENCODER_MODE_DP;
     case KC_VGA:
@@ -1150,7 +1270,7 @@ static int get_encoder_mode(void)
     case KC_DVID:
     case KC_HDMIA:
     default:
-        return ATOM_ENCODER_MODE_DVI;
+        return hdmi ? ATOM_ENCODER_MODE_HDMI : ATOM_ENCODER_MODE_DVI;
     }
 }
 
@@ -1735,6 +1855,698 @@ finish:
 }
 
 /* ---------------------------------------------------------------------
+ * 0.62: HDMI audio, display side -- Linux radeon_audio.c, dce6_afmt.c,
+ * evergreen_hdmi.c (dce6_hdmi_funcs), with the EDID helpers of drm_edid.c
+ * and the AVI infoframe of video/hdmi.c.  DCE6 and DCE8 only.
+ *
+ * What it does, as Linux with radeon.audio = -1 (default):
+ *  - at the start (radeon_audio_init): all audio pins off
+ *  - for the monitor found (radeon_audio_detect, digital outputs): when it
+ *    reports audio (basic audio or an audio data block,
+ *    display_info.has_audio) one free pin is taken and switched on
+ *    (AUDIO_ENABLED), otherwise the pin is switched off.  Audio data only
+ *    flows in the HDMI or DP encoder mode: a DVI monitor without HDMI VSDB
+ *    keeps the DVI mode (no audio packets), as in Linux.
+ *  - at a mode set in the HDMI encoder mode (radeon_audio_hdmi_mode_set):
+ *    with audio: AV mute, speaker allocation, SADs, latency into the pin,
+ *    audio clock (DTO), VBI/GC packets, colour depth, ACR (N/CTS), audio
+ *    packets, pin select, AVI infoframe, unmute; without audio: colour
+ *    depth and AVI infoframe only.
+ *  - in the DP encoder mode (radeon_audio_dp_mode_set, only with audio):
+ *    speaker allocation (DP), SADs, latency, DTO1 from the display clock
+ *    VCO, audio packets, pin select, AVI infoframe.
+ *  - encoder on/off (radeon_audio_dpms -> evergreen_hdmi_enable /
+ *    evergreen_dp_enable): infoframes / secondary stream and audio
+ *    samples on (only with audio) or off.
+ * --------------------------------------------------------------------- */
+#include "radeon/radeon_cea_modes.h"
+
+#define AZ_F0_CODEC_ENDPOINT_INDEX        0x5E00
+#define   AZ_ENDPOINT_REG_WRITE_EN        (1u << 8)
+#define AZ_F0_CODEC_ENDPOINT_DATA         0x5E04
+#define AZ_CHANNEL_SPEAKER                0x25
+#define   AZ_SPEAKER_ALLOCATION_MASK      0x7f
+#define   AZ_HDMI_CONNECTION              (1u << 16)
+#define   AZ_DP_CONNECTION                (1u << 17)
+#define AZ_RESPONSE_LIPSYNC               0x37
+#define AZ_HOT_PLUG_CONTROL               0x54
+#define   AZ_AUDIO_ENABLED                (1u << 31)
+#define AZ_CONFIGURATION_DEFAULT          0x56
+#define DCCG_AUDIO_DTO_SOURCE             0x05ac
+#define DCCG_AUDIO_DTO0_PHASE             0x05b0
+#define DCCG_AUDIO_DTO0_MODULE            0x05b4
+#define HDMI_CONTROL                      0x7030
+#define   HDMI_DEEP_COLOR_ENABLE          (1u << 24)
+#define   HDMI_DEEP_COLOR_DEPTH_MASK      (3u << 28)
+#define HDMI_AUDIO_PACKET_CONTROL         0x7038
+#define HDMI_ACR_PACKET_CONTROL           0x703c
+#define   HDMI_ACR_SOURCE                 (1u << 8)
+#define   HDMI_ACR_AUTO_SEND              (1u << 12)
+#define HDMI_VBI_PACKET_CONTROL           0x7040
+#define   HDMI_NULL_SEND                  (1u << 0)
+#define   HDMI_GC_SEND                    (1u << 4)
+#define   HDMI_GC_CONT                    (1u << 5)
+#define HDMI_INFOFRAME_CONTROL0           0x7044
+#define   HDMI_AVI_INFO_SEND              (1u << 0)
+#define   HDMI_AVI_INFO_CONT              (1u << 1)
+#define   HDMI_AUDIO_INFO_SEND            (1u << 4)
+#define   HDMI_AUDIO_INFO_CONT            (1u << 5)
+#define HDMI_INFOFRAME_CONTROL1           0x7048
+#define   HDMI_AVI_INFO_LINE_MASK         0x3fu
+#define HDMI_GC                           0x7058
+#define   HDMI_GC_AVMUTE                  (1u << 0)
+#define AFMT_AUDIO_PACKET_CONTROL2        0x705c
+#define AFMT_AVI_INFO0                    0x7084
+#define AFMT_AVI_INFO1                    0x7088
+#define AFMT_AVI_INFO2                    0x708c
+#define AFMT_AVI_INFO3                    0x7090
+#define HDMI_ACR_32_0                     0x70dc
+#define HDMI_ACR_32_1                     0x70e0
+#define HDMI_ACR_44_0                     0x70e4
+#define HDMI_ACR_44_1                     0x70e8
+#define HDMI_ACR_48_0                     0x70ec
+#define HDMI_ACR_48_1                     0x70f0
+#define AFMT_60958_0                      0x7104
+#define AFMT_60958_1                      0x7108
+#define AFMT_60958_2                      0x7120
+#define AFMT_AUDIO_PACKET_CONTROL         0x712c
+#define   AFMT_AUDIO_SAMPLE_SEND          (1u << 0)
+#define   AFMT_RESET_FIFO_WHEN_AUDIO_DIS  (1u << 11)
+#define   AFMT_60958_CS_UPDATE            (1u << 26)
+#define AFMT_INFOFRAME_CONTROL0           0x7134
+#define   AFMT_AUDIO_INFO_UPDATE          (1u << 7)
+#define AFMT_AUDIO_SRC_CONTROL            0x713c
+#define DCCG_AUDIO_DTO1_PHASE             0x05c0
+#define DCCG_AUDIO_DTO1_MODULE            0x05c4
+#define   DCCG_AUDIO_DTO_SEL              (1u << 4)
+#define DCE8_DCCG_AUDIO_DTO1_PHASE        0x05b8
+#define DCE8_DCCG_AUDIO_DTO1_MODULE       0x05bc
+#define DENTIST_DISPCLK_CNTL              0x0490
+#define EVERGREEN_DP_SEC_CNTL             0x7280
+#define   DP_SEC_STREAM_ENABLE            (1u << 0)
+#define   DP_SEC_ASP_ENABLE               (1u << 4)
+#define   DP_SEC_ATP_ENABLE               (1u << 8)
+#define   DP_SEC_AIP_ENABLE               (1u << 12)
+#define EVERGREEN_DP_SEC_TIMESTAMP        0x72a4
+
+/* radeon_display.c eg_offsets[]: AFMT block n = DIG encoder n */
+static uint32 afmt_offset(int dig)
+{
+    static const uint32 off[7] = {
+        0x6df0 - 0x6df0, 0x79f0 - 0x6df0, 0x105f0 - 0x6df0, 0x111f0 - 0x6df0,
+        0x11df0 - 0x6df0, 0x129f0 - 0x6df0, 0x13830 - 0x7030 };
+    return (dig >= 0 && dig < 7) ? off[dig] : 0;
+}
+
+/* radeon_audio_init(): number of endpoints */
+static int audio_num_pins(void)
+{
+    if (FAM == CHIP_KABINI || FAM == CHIP_MULLINS) return 3;   /* DCE8.3 */
+    if (IS_DCE8)               return 7;                       /* DCE8, DCE8.1 */
+    if (FAM == CHIP_OLAND)     return 2;                       /* DCE6.4 */
+    return 6;                                                  /* DCE6 */
+}
+
+static const uint32 audio_pin_off[7] = { 0x00, 0x18, 0x30, 0x48, 0x60, 0x78, 0x90 };
+
+/* dce6_endpoint_rreg / dce6_endpoint_wreg */
+static uint32 az_rreg(int pin, uint32 reg)
+{
+    WREG32(AZ_F0_CODEC_ENDPOINT_INDEX + audio_pin_off[pin], reg);
+    return RREG32(AZ_F0_CODEC_ENDPOINT_DATA + audio_pin_off[pin]);
+}
+static void az_wreg(int pin, uint32 reg, uint32 v)
+{
+    if (IS_DCE8)
+        WREG32(AZ_F0_CODEC_ENDPOINT_INDEX + audio_pin_off[pin], reg);
+    else
+        WREG32(AZ_F0_CODEC_ENDPOINT_INDEX + audio_pin_off[pin],
+               AZ_ENDPOINT_REG_WRITE_EN | (reg & 0xff));
+    WREG32(AZ_F0_CODEC_ENDPOINT_DATA + audio_pin_off[pin], v);
+}
+
+/* dce6_audio_enable() */
+static void audio_enable(int pin, BOOL on)
+{
+    if (pin < 0 || !hdmi_audio_dce())
+        return;
+    az_wreg(pin, AZ_HOT_PLUG_CONTROL, on ? AZ_AUDIO_ENABLED : 0);
+}
+
+/* --- EDID (drm_edid.c) --- */
+#define CEA_MAX_DB 32
+/* cea_db_iter over the CTA extension: revision 3+ only, a block must end
+ * before the detailed timings */
+static int cea_dbs(const uint8 *db[CEA_MAX_DB])
+{
+    int n = 0;
+    if (K.edid_blocks < 2)
+        return 0;
+    const uint8 *e = K.edid + 128;
+    if (e[0] != 0x02 || e[1] < 3)
+        return 0;
+    int d = e[2];
+    if (d < 4 || d > 127)
+        return 0;
+    for (int i = 4; i < d && n < CEA_MAX_DB; ) {
+        int len = e[i] & 0x1f;
+        if (i + 1 + len > d)
+            break;
+        db[n++] = e + i;
+        i += len + 1;
+    }
+    return n;
+}
+#define DB_TAG(db)   ((db)[0] >> 5)
+#define DB_LEN(db)   ((db)[0] & 0x1f)
+static BOOL db_is_vendor(const uint8 *db, uint32 oui)
+{
+    return DB_TAG(db) == 3 && DB_LEN(db) >= 3 &&
+           (((uint32)db[3] << 16) | ((uint32)db[2] << 8) | db[1]) == oui;
+}
+static BOOL db_is_ext(const uint8 *db, int tag)
+{
+    return DB_TAG(db) == 7 && DB_LEN(db) >= 1 && db[1] == tag;
+}
+#define HDMI_IEEE_OUI        0x000c03
+#define HDMI_FORUM_IEEE_OUI  0xc45dd8
+static BOOL db_is_hdmi_vsdb(const uint8 *db)
+{
+    return db_is_vendor(db, HDMI_IEEE_OUI) && DB_LEN(db) >= 5;
+}
+static BOOL db_is_hf(const uint8 *db)   /* HF-VSDB or HF-SCDB */
+{
+    return (db_is_vendor(db, HDMI_FORUM_IEEE_OUI) && DB_LEN(db) >= 7) ||
+           (db_is_ext(db, 0x79) && DB_LEN(db) >= 7);
+}
+
+/* drm_detect_monitor_audio / display_info.has_audio: basic audio in a
+ * CEA extension, or an audio data block */
+static BOOL edid_has_audio(void)
+{
+    const uint8 *db[CEA_MAX_DB];
+    if (K.edid_blocks >= 2 && K.edid[128] == 0x02 && (K.edid[131] & 0x40))
+        return TRUE;
+    int n = cea_dbs(db);
+    for (int i = 0; i < n; i++)
+        if (DB_TAG(db[i]) == 1)
+            return TRUE;
+    return FALSE;
+}
+
+/* --- CEA / HDMI VIC (drm_match_cea_mode, drm_match_hdmi_mode) --- */
+static BOOL cea_valid_vic(int vic)
+{
+    return (vic >= 1 && vic <= 127) || (vic >= 193 && vic <= 219);
+}
+#define KHZ2PICOS(a) (1000000000UL / (a))
+static BOOL cea_timing_match(const struct radeon_mode *m, const struct cea_mode_entry *c,
+                             uint16 vss, uint16 vse, uint16 vt)
+{
+    uint8 f = (uint8)(((m->flags & RADEON_MODE_NHSYNC) ? 1 : 0) |
+                      ((m->flags & RADEON_MODE_NVSYNC) ? 2 : 0));
+    return m->hdisplay == c->hdisplay && m->hsync_start == c->hsync_start &&
+           m->hsync_end == c->hsync_end && m->htotal == c->htotal &&
+           m->vdisplay == c->vdisplay && m->vsync_start == vss &&
+           m->vsync_end == vse && m->vtotal == vt && f == c->flags;
+}
+static BOOL cea_clock_match(const struct radeon_mode *m, const struct cea_mode_entry *c)
+{
+    return KHZ2PICOS(m->clock) == KHZ2PICOS(c->clock) ||
+           KHZ2PICOS(m->clock) == KHZ2PICOS(c->alt_clock);
+}
+static const struct cea_mode_entry *cea_match(const struct radeon_mode *m)
+{
+    if (!m->clock)
+        return NULL;
+    for (unsigned i = 0; i < sizeof(cea_modes) / sizeof(cea_modes[0]); i++) {
+        const struct cea_mode_entry *c = &cea_modes[i];
+        if (!cea_clock_match(m, c))
+            continue;
+        /* cea_mode_alternate_timings(): VIC 12/13 (and 8/9) up to vtotal
+         * 263, VIC 27/28 (and 23/24) up to 314, one line at a time */
+        int lim = (c->vic == 12 || c->vic == 13) ? 263 :
+                  (c->vic == 27 || c->vic == 28) ? 314 : c->vtotal;
+        uint16 vss = c->vsync_start, vse = c->vsync_end, vt = c->vtotal;
+        for (;;) {
+            if (cea_timing_match(m, c, vss, vse, vt))
+                return c;
+            if (vt >= lim)
+                break;
+            vss++; vse++; vt++;
+        }
+    }
+    return NULL;
+}
+static const struct cea_mode_entry *hdmi_vic_match(const struct radeon_mode *m)
+{
+    if (!m->clock)
+        return NULL;
+    for (unsigned i = 0; i < sizeof(hdmi_4k_modes) / sizeof(hdmi_4k_modes[0]); i++) {
+        const struct cea_mode_entry *c = &hdmi_4k_modes[i];
+        if (cea_clock_match(m, c) &&
+            cea_timing_match(m, c, c->vsync_start, c->vsync_end, c->vtotal))
+            return c;
+    }
+    return NULL;
+}
+
+/* --- AVI infoframe (drm_hdmi_avi_infoframe_from_display_mode,
+ *     hdmi_avi_infoframe_pack; radeon output_csc = BYPASS, so no
+ *     quantization range is set) --- */
+static void avi_infoframe(const struct radeon_mode *m, uint8 buf[17], int *vic_out)
+{
+    const uint8 *db[CEA_MAX_DB];
+    int n = cea_dbs(db);
+    BOOL has_hdmi_infoframe = FALSE, hdmi2 = FALSE;
+    uint8 vics[64];
+    int nvics = 0;
+
+    for (int i = 0; i < n; i++) {
+        const uint8 *d = db[i];
+        if (db_is_hdmi_vsdb(d)) {
+            if (DB_LEN(d) >= 8 && (d[8] & 0x20))   /* HDMI_Video_present */
+                has_hdmi_infoframe = TRUE;
+        } else if (db_is_hf(d)) {                   /* drm_parse_hdmi_forum_scds */
+            has_hdmi_infoframe = TRUE;
+            if (d[6] & 0x80)                        /* SCDC present */
+                hdmi2 = TRUE;
+        } else if (DB_TAG(d) == 2) {                /* video data block */
+            for (int k = 1; k <= DB_LEN(d) && nvics < 64; k++) {
+                int svd = d[k];
+                int vic = ((svd >= 1 && svd <= 64) || (svd >= 129 && svd <= 192)) ? (svd & 127) : svd;
+                vics[nvics++] = (uint8)(cea_valid_vic(vic) ? vic : 0);
+            }
+        } else if (db_is_ext(d, 14)) {              /* Y420VDB */
+            for (int k = 2; k <= DB_LEN(d); k++) {
+                int svd = d[k];
+                int vic = ((svd >= 1 && svd <= 64) || (svd >= 129 && svd <= 192)) ? (svd & 127) : svd;
+                if (cea_valid_vic(vic))
+                    hdmi2 = TRUE;                   /* YCbCr 4:2:0 */
+            }
+        } else if (db_is_ext(d, 15)) {              /* Y420CMDB */
+            int map_len = DB_LEN(d) - 1;
+            BOOL map = map_len == 0;
+            for (int k = 0; k < map_len && k < 8; k++)
+                if (d[2 + k])
+                    map = TRUE;
+            if (map)
+                hdmi2 = TRUE;
+        }
+    }
+
+    const struct cea_mode_entry *hv = has_hdmi_infoframe ? hdmi_vic_match(m) : NULL;
+    const struct cea_mode_entry *cv = hv ? NULL : cea_match(m);
+    int vic = cv ? cv->vic : 0;
+    int aspect = cv ? cv->aspect : hv ? hv->aspect : 0;
+    if (aspect > 2)                     /* > HDMI_PICTURE_ASPECT_16_9 */
+        aspect = 0;
+    if (!hdmi2 && vic > 64) {           /* vic_for_avi_infoframe() */
+        BOOL in_vdb = FALSE;
+        for (int i = 0; i < nvics; i++)
+            if (vics[i] == vic)
+                in_vdb = TRUE;
+        if (!in_vdb)
+            vic = 0;
+    }
+
+    memset(buf, 0, 17);
+    buf[0] = 0x82;                      /* HDMI_INFOFRAME_TYPE_AVI */
+    buf[1] = 2;                         /* version */
+    buf[2] = 13;                        /* HDMI_AVI_INFOFRAME_SIZE */
+    /* PB1: RGB, active format present (active aspect = picture, 8),
+     * underscan (2); PB2: picture aspect, active aspect */
+    buf[4] = (uint8)(2 | (1 << 4));
+    buf[5] = (uint8)(((aspect & 3) << 4) | 8);
+    buf[6] = 0;                         /* PB3: no ITC, default quantization */
+    buf[7] = (uint8)(vic & 0x7f);       /* PB4: VIC */
+    buf[8] = 0;                         /* PB5: limited YCC range, graphics, no repetition */
+    uint8 sum = 0;
+    for (int i = 0; i < 17; i++)
+        sum = (uint8)(sum + buf[i]);
+    buf[3] = (uint8)(256 - sum);
+    *vic_out = vic;
+}
+
+/* --- ACR (radeon_audio_acr, radeon_audio_calc_cts) --- */
+struct hdmi_acr { uint32 clock; int n32, cts32, n44, cts44, n48, cts48; };
+static uint32 gcd_u32(uint32 a, uint32 b)
+{
+    while (b) { uint32 t = a % b; a = b; b = t; }
+    return a;
+}
+static void acr_calc(uint32 clock, int *CTS, int *N, int freq)
+{
+    int n = 128 * freq, cts = (int)(clock * 1000);
+    uint32 div = gcd_u32((uint32)n, (uint32)cts);
+    n /= (int)div;
+    cts /= (int)div;
+    unsigned long mul = (unsigned long)(((128 * freq / 1000) + (n - 1)) / n);
+    n *= (int)mul;
+    cts *= (int)mul;
+    if (n < (128 * freq / 1500) || n > (128 * freq / 300))
+        DRAD("kms: HDMI audio: calculated ACR N %d for %d Hz is outside the spec", n, freq);
+    *N = n;
+    *CTS = cts;
+}
+static void acr_for(uint32 clock, struct hdmi_acr *a)
+{
+    static const struct hdmi_acr tab[] = {
+        /*  clock    N32  CTS32    N44  CTS44   N48  CTS48 */
+        {  25175,  4096,  25175, 28224, 125875, 6144,  25175 },
+        {  25200,  4096,  25200,  6272,  28000, 6144,  25200 },
+        {  27000,  4096,  27000,  6272,  30000, 6144,  27000 },
+        {  27027,  4096,  27027,  6272,  30030, 6144,  27027 },
+        {  54000,  4096,  54000,  6272,  60000, 6144,  54000 },
+        {  54054,  4096,  54054,  6272,  60060, 6144,  54054 },
+        {  74176,  4096,  74176,  5733,  75335, 6144,  74176 },
+        {  74250,  4096,  74250,  6272,  82500, 6144,  74250 },
+        { 148352,  4096, 148352,  5733, 150670, 6144, 148352 },
+        { 148500,  4096, 148500,  6272, 165000, 6144, 148500 },
+    };
+    for (unsigned i = 0; i < sizeof(tab) / sizeof(tab[0]); i++)
+        if (tab[i].clock == clock) {
+            *a = tab[i];
+            return;
+        }
+    a->clock = clock;
+    acr_calc(clock, &a->cts32, &a->n32, 32000);
+    acr_calc(clock, &a->cts44, &a->n44, 44100);
+    acr_calc(clock, &a->cts48, &a->n48, 48000);
+}
+
+/* radeon_audio_init(): all pins off */
+static void audio_init(void)
+{
+    if (!hdmi_audio_dce())
+        return;
+    for (int p = 0; p < audio_num_pins(); p++)
+        audio_enable(p, FALSE);
+    K.audio_pin = -1;
+}
+
+/* dce6_audio_get_pin(): the first connected pin (port connectivity not
+ * "none"); one output is driven, so no other encoder holds a pin */
+static int audio_get_pin(void)
+{
+    for (int p = 0; p < audio_num_pins(); p++)
+        if (((az_rreg(p, AZ_CONFIGURATION_DEFAULT) >> 30) & 3) != 1)
+            return p;
+    DRAD("kms: HDMI audio: no connected audio pins found");
+    return -1;
+}
+
+/* radeon_audio_detect() for the output in use */
+static void audio_detect(void)
+{
+    if (!hdmi_audio_dce())
+        return;
+    if (!K.digital) {                   /* radeon_encoder_is_digital() */
+        K.has_audio = FALSE;
+        DRAD("kms: audio: off (analog output)");
+        return;
+    }
+    K.has_audio = edid_has_audio();
+    if (K.has_audio) {
+        int em = get_encoder_mode();
+        if (K.audio_pin < 0)
+            K.audio_pin = audio_get_pin();
+        audio_enable(K.audio_pin, TRUE);
+        DRAD("kms: audio: monitor with audio, AZ pin %d on%s", K.audio_pin,
+             em == ATOM_ENCODER_MODE_HDMI ? " (HDMI)" :
+             ENCODER_MODE_IS_DP(em) ? " (DisplayPort)" :
+             " (DVI mode: no HDMI VSDB, so no audio data is sent)");
+    } else {
+        audio_enable(K.audio_pin, FALSE);
+        K.audio_pin = -1;
+        DRAD("kms: audio: off (the monitor reports no audio)");
+    }
+}
+
+/* radeon_audio_write_speaker_allocation (dce6_afmt_hdmi_/dp_write_speaker_
+ * allocation), radeon_audio_write_sad_regs (dce6_afmt_write_sad_regs),
+ * radeon_audio_write_latency_fields (dce6_afmt_write_latency_fields) */
+static void audio_write_pin(BOOL dp)
+{
+    const uint8 *db[CEA_MAX_DB];
+    int n = cea_dbs(db), pin = K.audio_pin;
+    uint32 t;
+
+    if (pin < 0)                        /* !dig->pin */
+        return;
+    const uint8 *spk = NULL;
+    for (int i = 0; i < n && !spk; i++)
+        if (DB_TAG(db[i]) == 4 && DB_LEN(db[i]) == 3)
+            spk = db[i] + 1;
+    t = az_rreg(pin, AZ_CHANNEL_SPEAKER);
+    if (dp) {
+        t &= ~(AZ_HDMI_CONNECTION | AZ_SPEAKER_ALLOCATION_MASK);
+        t |= AZ_DP_CONNECTION;
+    } else {
+        t &= ~(AZ_DP_CONNECTION | AZ_SPEAKER_ALLOCATION_MASK);
+        t |= AZ_HDMI_CONNECTION;
+    }
+    t |= spk ? (spk[0] & 0x7fu) : 5u;               /* 5: stereo */
+    az_wreg(pin, AZ_CHANNEL_SPEAKER, t);
+
+
+    /* dce6_afmt_write_sad_regs() -- only when there are SADs
+     * (radeon_audio_write_sad_regs returns for sad_count <= 0) */
+    const uint8 *sad = NULL;
+    int nsad = 0;
+    for (int i = 0; i < n && !sad; i++)
+        if (DB_TAG(db[i]) == 1) {
+            sad = db[i] + 1;
+            nsad = DB_LEN(db[i]) / 3;
+        }
+    if (nsad > 0) {
+        static const uint8 reg_type[12][2] = {      /* descriptor reg, HDMI coding type */
+            { 0x28, 1 }, { 0x29, 2 }, { 0x2A, 3 }, { 0x2B, 4 }, { 0x2C, 5 }, { 0x2D, 6 },
+            { 0x2E, 7 }, { 0x2F, 8 }, { 0x31, 10 }, { 0x32, 11 }, { 0x33, 12 }, { 0x35, 14 } };
+        for (int r = 0; r < 12; r++) {
+            uint32 value = 0;
+            uint8 stereo_freqs = 0;
+            int max_channels = -1;
+            for (int j = 0; j < nsad; j++) {
+                const uint8 *s3 = sad + j * 3;
+                int format = (s3[0] & 0x78) >> 3, channels = s3[0] & 7;
+                uint8 freq = s3[1] & 0x7f, byte2 = s3[2];
+                if (format == reg_type[r][1]) {
+                    if (channels > max_channels) {
+                        value = (uint32)(channels & 7) | ((uint32)byte2 << 16) |
+                                ((uint32)freq << 8);
+                        max_channels = channels;
+                    }
+                    if (format == 1)
+                        stereo_freqs |= freq;
+                    else
+                        break;
+                }
+            }
+            value |= (uint32)stereo_freqs << 24;
+            az_wreg(pin, reg_type[r][0], value);
+        }
+    }
+
+    /* dce6_afmt_write_latency_fields(), progressive mode */
+    t = 0;
+    for (int i = 0; i < n; i++)
+        if (db_is_hdmi_vsdb(db[i]) && DB_LEN(db[i]) >= 10 && (db[i][8] & 0x80))
+            t = db[i][9] | ((uint32)db[i][10] << 8);
+    az_wreg(pin, AZ_RESPONSE_LIPSYNC, t);
+}
+
+/* radeon_audio_set_avi_packet() -> evergreen_set_avi_packet() */
+static void audio_set_avi_packet(const struct radeon_mode *m, uint32 o, const char *what)
+{
+    uint8 avi[17];
+    int vic = 0;
+    avi_infoframe(m, avi, &vic);
+    const uint8 *f = avi + 3;
+    WREG32(AFMT_AVI_INFO0 + o, f[0] | (f[1] << 8) | (f[2] << 16) | ((uint32)f[3] << 24));
+    WREG32(AFMT_AVI_INFO1 + o, f[4] | (f[5] << 8) | (f[6] << 16) | ((uint32)f[7] << 24));
+    WREG32(AFMT_AVI_INFO2 + o, f[8] | (f[9] << 8) | (f[10] << 16) | ((uint32)f[11] << 24));
+    WREG32(AFMT_AVI_INFO3 + o, f[12] | (f[13] << 8) | ((uint32)avi[1] << 24));
+    WREG32(HDMI_INFOFRAME_CONTROL1 + o,
+           (RREG32(HDMI_INFOFRAME_CONTROL1 + o) & ~HDMI_AVI_INFO_LINE_MASK) | 2);
+    DRAD("kms: %s: AVI infoframe VIC %d, picture aspect %s", what, vic,
+         (avi[5] >> 4) == 1 ? "4:3" : (avi[5] >> 4) == 2 ? "16:9" : "none");
+}
+
+/* dce4_set_audio_packet() + dce6_afmt_select_pin() */
+static void audio_set_audio_packet(uint32 o)
+{
+    WREG32(AFMT_INFOFRAME_CONTROL0 + o, AFMT_AUDIO_INFO_UPDATE);
+    WREG32(AFMT_60958_0 + o, 1u << 20);                       /* channel L = 1 */
+    WREG32(AFMT_60958_1 + o, 2u << 20);                       /* channel R = 2 */
+    WREG32(AFMT_60958_2 + o, 3u | (4u << 4) | (5u << 8) | (6u << 12) | (7u << 16) | (8u << 20));
+    WREG32(AFMT_AUDIO_PACKET_CONTROL2 + o, 0xffu << 8);       /* all channels */
+    WREG32(HDMI_AUDIO_PACKET_CONTROL + o, (1u << 4) | (3u << 16)); /* delay, 3 per line */
+    WREG32(AFMT_AUDIO_PACKET_CONTROL + o, RREG32(AFMT_AUDIO_PACKET_CONTROL + o) |
+           AFMT_RESET_FIFO_WHEN_AUDIO_DIS | AFMT_60958_CS_UPDATE);
+}
+static void audio_select_pin(uint32 o)
+{
+    if (K.audio_pin < 0)                /* !dig->pin */
+        return;
+    WREG32(AFMT_AUDIO_SRC_CONTROL + o, (uint32)K.audio_pin & 7);
+}
+
+/* radeon_audio_hdmi_mode_set() with dce6_hdmi_funcs */
+static void audio_hdmi_mode_set(const struct radeon_mode *m)
+{
+    int dig = cur_enc()->dig_encoder;
+    if (dig < 0)
+        return;
+    uint32 o = afmt_offset(dig);
+    BOOL audio = K.has_audio;           /* connector->display_info.has_audio */
+
+    if (audio) {
+        /* dce4_set_mute(true) */
+        WREG32(HDMI_GC + o, RREG32(HDMI_GC + o) | HDMI_GC_AVMUTE);
+
+        audio_write_pin(FALSE);
+
+        /* dce6_hdmi_audio_set_dto(): DTO0, 24 MHz / pixel clock */
+        WREG32(DCCG_AUDIO_DTO_SOURCE, (uint32)K.crtc_id & 7);
+        WREG32(DCCG_AUDIO_DTO0_PHASE, 24000);
+        WREG32(DCCG_AUDIO_DTO0_MODULE, m->clock);
+
+        /* dce4_set_vbi_packet() */
+        WREG32(HDMI_VBI_PACKET_CONTROL + o, HDMI_NULL_SEND | HDMI_GC_SEND | HDMI_GC_CONT);
+    }
+
+    /* dce4_hdmi_set_color_depth(), bpc 8: deep colour off */
+    WREG32(HDMI_CONTROL + o,
+           RREG32(HDMI_CONTROL + o) & ~(HDMI_DEEP_COLOR_ENABLE | HDMI_DEEP_COLOR_DEPTH_MASK));
+
+    if (audio) {
+        /* evergreen_hdmi_update_acr(), bpc 8: CTS from the registers */
+        struct hdmi_acr a;
+        acr_for(m->clock, &a);
+        WREG32(HDMI_ACR_PACKET_CONTROL + o, HDMI_ACR_SOURCE | HDMI_ACR_AUTO_SEND);
+        WREG32(HDMI_ACR_32_0 + o, ((uint32)a.cts32 & 0xfffff) << 12);
+        WREG32(HDMI_ACR_32_1 + o, (uint32)a.n32);
+        WREG32(HDMI_ACR_44_0 + o, ((uint32)a.cts44 & 0xfffff) << 12);
+        WREG32(HDMI_ACR_44_1 + o, (uint32)a.n44);
+        WREG32(HDMI_ACR_48_0 + o, ((uint32)a.cts48 & 0xfffff) << 12);
+        WREG32(HDMI_ACR_48_1 + o, (uint32)a.n48);
+
+        audio_set_audio_packet(o);
+        audio_select_pin(o);
+
+        DRAD("kms: HDMI audio: DIG%d, AZ pin %d, audio clock 24000/%lu, ACR N/CTS 32k %d/%d, "
+             "44.1k %d/%d, 48k %d/%d", dig, K.audio_pin, (unsigned long)m->clock,
+             a.n32, a.cts32, a.n44, a.cts44, a.n48, a.cts48);
+    }
+
+    audio_set_avi_packet(m, o, audio ? "HDMI" : "HDMI (no audio: infoframe only)");
+
+    if (audio)                          /* dce4_set_mute(false) */
+        WREG32(HDMI_GC + o, RREG32(HDMI_GC + o) & ~HDMI_GC_AVMUTE);
+}
+
+/* radeon_audio_decode_dfs_div() */
+static uint32 audio_decode_dfs_div(uint32 div)
+{
+    if (div >= 8 && div < 64)
+        return (div - 8) * 25 + 200;
+    if (div >= 64 && div < 96)
+        return (div - 64) * 50 + 1600;
+    if (div >= 96 && div < 128)
+        return (div - 96) * 100 + 3200;
+    return 0;
+}
+
+/* radeon_audio_dp_mode_set() with dce6_dp_funcs (only with audio) */
+static void audio_dp_mode_set(const struct radeon_mode *m)
+{
+    int dig = cur_enc()->dig_encoder;
+    if (dig < 0 || !K.has_audio)
+        return;
+    uint32 o = afmt_offset(dig);
+    uint32 clock = K.vco_freq * 10;     /* radeon_audio_set_dto(rdev->clock.vco_freq * 10) */
+
+    audio_write_pin(TRUE);
+
+    /* dce6_dp_audio_set_dto(): DTO1 */
+    WREG32(DCCG_AUDIO_DTO_SOURCE, DCCG_AUDIO_DTO_SEL | ((uint32)K.crtc_id & 7));
+    if (IS_DCE8) {
+        uint32 div = audio_decode_dfs_div((RREG32(DENTIST_DISPCLK_CNTL) >> 24) & 0x7f);
+        if (div)
+            clock = clock * 100 / div;
+        WREG32(DCE8_DCCG_AUDIO_DTO1_PHASE, 24000);
+        WREG32(DCE8_DCCG_AUDIO_DTO1_MODULE, clock);
+    } else {
+        WREG32(DCCG_AUDIO_DTO1_PHASE, 24000);
+        WREG32(DCCG_AUDIO_DTO1_MODULE, clock);
+    }
+
+    audio_set_audio_packet(o);
+    audio_select_pin(o);
+    audio_set_avi_packet(m, o, "DP audio");
+    DRAD("kms: DP audio: DIG%d, AZ pin %d, audio clock DTO1 24000/%lu",
+         dig, K.audio_pin, (unsigned long)clock);
+}
+
+/* evergreen_dp_enable() on DCE6/DCE8 (no N base multiple there) */
+static void audio_dp_enable(BOOL on)
+{
+    int dig = cur_enc()->dig_encoder;
+    if (dig < 0)
+        return;
+    uint32 o = afmt_offset(dig);
+    if (on && K.has_audio) {
+        WREG32(AFMT_AUDIO_PACKET_CONTROL + o,
+               RREG32(AFMT_AUDIO_PACKET_CONTROL + o) | AFMT_AUDIO_SAMPLE_SEND);
+        WREG32(EVERGREEN_DP_SEC_TIMESTAMP + o, 1);          /* timestamp mode 1 */
+        WREG32(EVERGREEN_DP_SEC_CNTL + o, DP_SEC_ASP_ENABLE | DP_SEC_ATP_ENABLE |
+               DP_SEC_AIP_ENABLE | DP_SEC_STREAM_ENABLE);
+    } else {
+        WREG32(EVERGREEN_DP_SEC_CNTL + o, 0);
+        WREG32(AFMT_AUDIO_PACKET_CONTROL + o,
+               RREG32(AFMT_AUDIO_PACKET_CONTROL + o) & ~AFMT_AUDIO_SAMPLE_SEND);
+    }
+}
+
+/* evergreen_hdmi_enable() */
+static void audio_hdmi_enable(BOOL on)
+{
+    int dig = cur_enc()->dig_encoder;
+    if (dig < 0)
+        return;
+    uint32 o = afmt_offset(dig);
+    if (on) {
+        if (K.has_audio) {
+            WREG32(HDMI_INFOFRAME_CONTROL0 + o, HDMI_AVI_INFO_SEND | HDMI_AVI_INFO_CONT |
+                   HDMI_AUDIO_INFO_SEND | HDMI_AUDIO_INFO_CONT);
+            WREG32(AFMT_AUDIO_PACKET_CONTROL + o,
+                   RREG32(AFMT_AUDIO_PACKET_CONTROL + o) | AFMT_AUDIO_SAMPLE_SEND);
+        } else {
+            WREG32(HDMI_INFOFRAME_CONTROL0 + o, HDMI_AVI_INFO_SEND | HDMI_AVI_INFO_CONT);
+            WREG32(AFMT_AUDIO_PACKET_CONTROL + o,
+                   RREG32(AFMT_AUDIO_PACKET_CONTROL + o) & ~AFMT_AUDIO_SAMPLE_SEND);
+        }
+    } else {
+        WREG32(AFMT_AUDIO_PACKET_CONTROL + o,
+               RREG32(AFMT_AUDIO_PACKET_CONTROL + o) & ~AFMT_AUDIO_SAMPLE_SEND);
+        WREG32(HDMI_INFOFRAME_CONTROL0 + o, 0);
+    }
+}
+
+/* radeon_audio_dpms(): HDMI or DP encoder mode (DCE6/DCE8) */
+static void audio_dpms(BOOL on)
+{
+    if (!hdmi_audio_dce())
+        return;
+    int em = get_encoder_mode();
+    if (em == ATOM_ENCODER_MODE_HDMI)
+        audio_hdmi_enable(on);
+    else if (ENCODER_MODE_IS_DP(em))
+        audio_dp_enable(on);
+}
+
+/* ---------------------------------------------------------------------
  * Encoder dpms / prepare / mode_set / commit
  * --------------------------------------------------------------------- */
 /* radeon_atom_encoder_dpms_dig() for DCE4+ (DCE5+ incl. panel mode) */
@@ -1766,6 +2578,9 @@ static void encoder_dpms_dig(BOOL on)
 static void encoder_dpms(BOOL on)
 {
     struct kms_encoder *e = cur_enc();
+    /* 0.62: radeon_audio_dpms() first (HDMI or DP encoder mode) */
+    if (enc_is_dig(e))
+        audio_dpms(on);
     if (enc_is_dig(e)) {
         encoder_dpms_dig(on);
     } else if (enc_is_dac(e)) {
@@ -2170,6 +2985,8 @@ static void program_pll(int crtc_id, int pll_id, int encoder_mode, int encoder_i
         args.v5.ulFbDivDecFrac = cpu_to_le32(frac_fb_div * 100000);
         args.v5.ucPostDiv = (u8)post_div;
         args.v5.ucMiscInfo = 0;
+        if (encoder_mode == ATOM_ENCODER_MODE_HDMI)     /* bpc 8 */
+            args.v5.ucMiscInfo |= PIXEL_CLOCK_V5_MISC_HDMI_24BPP;
         args.v5.ucTransmitterID = (u8)encoder_id;
         args.v5.ucEncoderMode = (u8)encoder_mode;
         args.v5.ucPpll = (u8)pll_id;
@@ -2181,6 +2998,8 @@ static void program_pll(int crtc_id, int pll_id, int encoder_mode, int encoder_i
         args.v6.ulFbDivDecFrac = cpu_to_le32(frac_fb_div * 100000);
         args.v6.ucPostDiv = (u8)post_div;
         args.v6.ucMiscInfo = 0;
+        if (encoder_mode == ATOM_ENCODER_MODE_HDMI)     /* bpc 8 */
+            args.v6.ucMiscInfo |= PIXEL_CLOCK_V6_MISC_HDMI_24BPP;
         args.v6.ucTransmitterID = (u8)encoder_id;
         args.v6.ucEncoderMode = (u8)encoder_mode;
         args.v6.ucPpll = (u8)pll_id;
@@ -2381,6 +3200,7 @@ BOOL radeon_kms_init(struct RadeonState *rs, int crtc)
     K.crtc_id = crtc;
     K.pll_id = ATOM_PPLL_INVALID;
     K.bpc = 8;
+    K.audio_pin = -1;
 
     if (!K.ctx || crtc < 0)
         return FALSE;
@@ -2427,6 +3247,10 @@ BOOL radeon_kms_init(struct RadeonState *rs, int crtc)
          kc_name[c->type], cur_enc()->enc_enum, K.digital ? "digital" : "analog",
          K.is_hdmi ? ", HDMI monitor" : "", K.edid_blocks,
          (unsigned long)K.max_clock, K.n_modes);
+    edid_audio_log();
+    /* 0.62: radeon_audio_init() and radeon_audio_detect() */
+    audio_init();
+    audio_detect();
     for (int i = 0; i < K.n_modes; i++) {
         const struct radeon_mode *m = &K.modes[i];
         uint32 r = mode_refresh_mhz(m);
@@ -2542,6 +3366,15 @@ BOOL radeon_kms_set_mode(struct RadeonState *rs, const struct radeon_mode *m)
     encoder_dpms(FALSE);
     if (enc_is_dac(e))
         dac_setup(ATOM_ENABLE);
+    /* 0.62: radeon_audio_mode_set() at the end of the encoder mode_set
+     * (HDMI or DP encoder mode, DCE6/DCE8) */
+    if (dig && hdmi_audio_dce()) {
+        int em = get_encoder_mode();
+        if (em == ATOM_ENCODER_MODE_HDMI)
+            audio_hdmi_mode_set(m);
+        else if (ENCODER_MODE_IS_DP(em))
+            audio_dp_mode_set(m);
+    }
 
     /* crtc commit */
     crtc_dpms(TRUE);
@@ -2591,6 +3424,15 @@ BOOL radeon_kms_dpms(struct RadeonState *rs, BOOL on)
 BOOL radeon_kms_active(void)
 {
     return K.ok && K.hw_inited;
+}
+
+/* 0.62: DIG encoder of the output in use (-1: none / analog), for the
+ * audio log (rchip_audio.c: which AFMT block belongs to the monitor) */
+int radeon_kms_dig_encoder(void)
+{
+    if (!K.ok)
+        return -1;
+    return cur_enc()->dig_encoder;
 }
 
 /* 0.61: monitor check at a mode switch, as RadeonHD.chip rhdHPDCheck
@@ -2653,8 +3495,11 @@ BOOL radeon_kms_hpd_check(struct RadeonState *rs)
         if (K.hw_inited)
             encoder_dpms(FALSE);
         cur_enc()->dig_encoder = -1;
+        /* 0.62: radeon_audio_detect() for the old connector (disconnected) */
+        audio_enable(K.audio_pin, FALSE);
         neu.enc[old.ei] = K.enc[old.ei];
         K = neu;
+        K.audio_pin = -1;
     }
     set_max_clock();
     /* the new transmitter has not been initialised (radeon_atom_encoder_init
@@ -2669,6 +3514,8 @@ BOOL radeon_kms_hpd_check(struct RadeonState *rs)
          kc_name[old.con[old.ci].type], old.ci, kc_name[c->type], K.ci, cur_enc()->enc_enum,
          K.digital ? "digital" : "analog", K.is_hdmi ? ", HDMI monitor" : "",
          (unsigned long)K.max_clock);
+    edid_audio_log();
+    audio_detect();                     /* 0.62: radeon_audio_detect() */
     logged_ci = -1;
     return TRUE;
 }

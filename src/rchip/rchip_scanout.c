@@ -418,6 +418,7 @@ void rchip_mode_switch(struct RChip *rc, struct ModeInfo *mi)
         rc->scan_applied = FALSE;           /* rewrite surface + viewport */
         rchip_cursor_restore(rc);
         rchip_dpm_display(rc, m);           /* 0.60: watermarks, power state */
+        rchip_audio_after_modeset(rc);      /* 0.62: audio log, once */
         return;
     }
     const struct radeon_mode *back = rchip_find_timing(rc, rc->hw_w, rc->hw_h);

@@ -35,7 +35,7 @@
  * the major number, lib_Revision the minor one. */
 #define RCHIP_VER_MAJOR  0
 #define RCHIP_VER_MINOR  60
-#define RCHIP_VERSION    "0.61"
+#define RCHIP_VERSION    "0.62"
 
 /* Board type for BoardInfo->BoardType: a value outside Hyperion's
  * reserved range; display only. */
@@ -295,6 +295,10 @@ BOOL   rchip_irq_set(struct RChip *rc, BOOL enable);
 void   rchip_irq_resume(struct RChip *rc);
 /* rchip_bridge.c (0.61): blind prefetch on a PLX PEX 8111/8112 above the card */
 void   rchip_bridge_prefetch(struct RChip *rc);
+/* rchip_audio.c (0.62): audio diagnosis, log only */
+void   rchip_audio_report(struct RChip *rc);
+void   rchip_audio_display_dump(struct RChip *rc, const char *when);
+void   rchip_audio_after_modeset(struct RChip *rc);
 
 /* rchip_gart.c */
 void   rchip_gart_init(struct RChip *rc);

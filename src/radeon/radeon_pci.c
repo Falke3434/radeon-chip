@@ -225,6 +225,104 @@ struct PCIDevice *radeon_pci_find_gpu(struct PCIIFace *IPCI, uint16 want_device)
     return NULL;
 }
 
+/* 0.62: the HDMI/DP audio function of the card (HD Audio controller,
+ * class 04 subclass 03) -- read only, PCI configuration space.  On real
+ * hardware it is function 1 of the GPU's slot; in QEMU a passed-through
+ * function appears in a slot of its own unless it was given
+ * multifunction=on, so any ATI HD Audio device counts, the same slot first. */
+static const char *hda_name(uint16 dev)
+{
+    switch (dev) {
+    case 0xaaa0: return "Tahiti HDMI Audio";
+    case 0xaab0: return "Cape Verde/Pitcairn/Oland HDMI Audio";
+    case 0xaac0: return "Bonaire HDMI Audio";
+    case 0xaac8: return "Hawaii HDMI Audio";
+    case 0xaad8: return "Tonga HDMI Audio";
+    case 0xaae0: return "Baffin HDMI Audio";
+    case 0xaaf0: return "Ellesmere HDMI Audio";
+    case 0xaa98: return "Caicos HDMI Audio";
+    case 0xaa90: return "Turks HDMI Audio";
+    case 0xaa88: return "Barts HDMI Audio";
+    case 0xaa80: return "Cayman HDMI Audio";
+    case 0xaa68: return "Cedar HDMI Audio";
+    case 0xaa60: return "Redwood HDMI Audio";
+    case 0xaa58: return "Juniper HDMI Audio";
+    case 0xaa50: return "Cypress HDMI Audio";
+    default:     return "HD Audio";
+    }
+}
+
+void radeon_pci_audio_report(struct RadeonState *rs, radeon_hda_hook hda)
+{
+    struct PCIIFace *IPCI = rs->IPCI;
+    struct PCIDevice *best = NULL;
+    UBYTE gb = 0, gd = 0, gf = 0;
+    BOOL same = FALSE;
+    int found = 0;
+
+    if (!IPCI || !rs->pci)
+        return;
+    rs->pci->GetAddress(&gb, &gd, &gf);
+    for (uint32 idx = 0; idx < 32; idx++) {
+        struct PCIDevice *d = IPCI->FindDeviceTags(FDT_VendorID, RADEON_PCI_VENDOR_ATI,
+                                                   FDT_Index, idx, TAG_DONE);
+        if (!d || d == rs->pci)
+            continue;
+        if ((d->ReadConfigLong(RAD_PCI_REVISION_CLASS) >> 16) != 0x0403) {
+            IPCI->FreeDevice(d);
+            continue;
+        }
+        UBYTE b = 0, dv = 0, f = 0;
+        d->GetAddress(&b, &dv, &f);
+        found++;
+        if (!best || (b == gb && dv == gd && !same)) {
+            if (best) IPCI->FreeDevice(best);
+            best = d;
+            same = (b == gb && dv == gd);
+        } else
+            IPCI->FreeDevice(d);
+    }
+    if (!best) {
+        DRAD("audio: no HD Audio function of the card visible on the PCI bus "
+             "(HDMI/DP sound needs it; in QEMU pass function .1 of the card through as well)");
+        return;
+    }
+    {
+        UBYTE b = 0, dv = 0, f = 0;
+        uint16 vid = best->ReadConfigWord(RAD_PCI_VENDOR_ID), did = best->ReadConfigWord(RAD_PCI_DEVICE_ID);
+        uint16 cmd = best->ReadConfigWord(0x04), sts = best->ReadConfigWord(0x06);
+        uint32 rc = best->ReadConfigLong(RAD_PCI_REVISION_CLASS);
+        uint32 bar0 = best->ReadConfigLong(0x10), sub = best->ReadConfigLong(0x2C);
+        uint8 line = best->ReadConfigByte(0x3C), pin = best->ReadConfigByte(0x3D);
+        struct PCIResourceRange *r = best->GetResourceRange(0);
+        best->GetAddress(&b, &dv, &f);
+        DRAD("audio: %04x:%04x rev %02x (%s) at PCI %u:%u.%u%s",
+             (unsigned)vid, (unsigned)did, (unsigned)(rc & 0xFF), hda_name(did),
+             (unsigned)b, (unsigned)dv, (unsigned)f,
+             same ? ", same slot as the GPU" : ", other slot than the GPU (QEMU without multifunction=on?)");
+        DRAD("audio:   subsystem %04lx:%04lx, class %06lx, command 0x%04x (memory %s, bus master %s, INTx %s), status 0x%04x",
+             (unsigned long)(sub & 0xFFFF), (unsigned long)(sub >> 16), (unsigned long)(rc >> 8),
+             (unsigned)cmd, (cmd & 2) ? "on" : "off", (cmd & 4) ? "on" : "off",
+             (cmd & 0x400) ? "disabled" : "enabled", (unsigned)sts);
+        if (r)
+            DRAD("audio:   BAR0 0x%08lx, %lu KB (register BAR of the HDA controller)%s",
+                 (unsigned long)r->BaseAddress, (unsigned long)(r->Size >> 10),
+                 (bar0 & 4) ? ", 64 bit" : "");
+        else
+            DRAD("audio:   BAR0 raw 0x%08lx (no resource range)", (unsigned long)bar0);
+        DRAD("audio:   interrupt line %u, pin %c%s", (unsigned)line,
+             pin >= 1 && pin <= 4 ? (char)('A' + pin - 1) : '-',
+             line == 0xFF ? " -- not set up by the firmware" : "");
+        if (found > 1)
+            DRAD("audio:   %d ATI HD Audio functions found, the first is shown", found);
+        if (hda && r && (r->Flags & PCI_RANGE_MEMORY))
+            hda(rs, best, r->BaseAddress, r->Size);
+        if (r)
+            best->FreeResourceRange(r);
+        IPCI->FreeDevice(best);
+    }
+}
+
 BOOL radeon_pci_open(struct RadeonState *rs, uint16 want_device)
 {
     struct ExecIFace *IExec = rs->IExec;
