@@ -7,11 +7,14 @@
  *        echo 1 > /sys/bus/pci/devices/<addr>/rom
  *        cat /sys/bus/pci/devices/<addr>/rom > card.rom
  *        echo 0 > /sys/bus/pci/devices/<addr>/rom )
- *   2. TODO: the card's expansion ROM through PCI.  Linux does this with
- *      pci_map_rom(); it needs a free PCI memory window for the ROM BAR
- *      (config offset 0x30), and for some chips an extra register dance
- *      to make the ROM readable (radeon_read_disabled_bios).  Not done:
- *      no verified way yet to get such a window from expansion.library.
+ *   2. the card's expansion ROM through PCI (0.63, Evergreen and
+ *      Northern Islands, which have no ROM_INDEX/ROM_DATA registers).
+ *      Linux does this with pci_map_rom() (radeon_read_bios), and if that
+ *      gives no image, again after enabling the ROM by registers
+ *      (radeon_read_disabled_bios: r700_ / ni_read_disabled_bios).
+ *      expansion.library has no call for a ROM window, so the ROM BAR is
+ *      laid over the VRAM BAR for the copy, as RadeonHD.chip does
+ *      (decompiled 0x0102B514): its CPU address is valid on every Amiga.
  *
  * Validation follows Linux, in this order:
  *   radeon_get_bios() (radeon_bios.c): 0x55 0xAA signature; the PCI data
@@ -135,6 +138,185 @@ static void rom_read_dwords(struct RadeonState *rs, uint8 *dst, uint32 len_bytes
     }
 }
 
+/* ------------------------------------------------------------------------
+ * 0.63: Evergreen / Northern Islands -- the PCI expansion ROM.
+ *
+ * Linux radeon_get_bios() for these chips: radeon_read_bios() (pci_map_rom,
+ * 0x55 0xAA, copy), and if that fails radeon_read_disabled_bios():
+ * r700_read_disabled_bios() for Evergreen, ni_read_disabled_bios() for
+ * Barts and newer -- ROM enabled in BUS_CNTL, VGA mode off, ROM clock
+ * (SCK_OVERWRITE), read, every register restored.
+ *
+ * The window: RadeonHD.chip (0x0102B514) sizes the ROM BAR (write
+ * 0xFFFFF800 to config 0x30, read back, restore), then with memory decoding
+ * off moves the VRAM BAR to 0, puts the ROM BAR at the old VRAM BAR
+ * address, switches decoding on and the ROM enable bit, and reads the ROM
+ * through the VRAM BAR's CPU address.  Afterwards decoding off, ROM BAR
+ * restored, VRAM BAR restored, command register restored.  The display
+ * keeps running: the CRTC reads VRAM through the memory controller, not
+ * through the BAR.  Forbid() keeps other tasks off the VRAM window.
+ * Only with the card held exclusively.
+ * ---------------------------------------------------------------------- */
+#define PCI_CFG_COMMAND             0x04
+#define PCI_CFG_ROM                 0x30
+#define   PCI_ROM_ENABLE            0x00000001u
+#define   PCI_ROM_ADDR_MASK         0xFFFFF800u
+#define PCI_CMD_MEMORY              0x0002
+
+/* r600_reg.h, r500_reg.h, radeon_reg.h */
+#define R600_BUS_CNTL               0x5420
+#define   R600_BIOS_ROM_DIS         (1u << 1)
+#define R600_ROM_CNTL               0x1600
+#define   R600_SCK_OVERWRITE        (1u << 1)
+#define AVIVO_VGA_RENDER_CONTROL    0x0300
+#define   AVIVO_VGA_VSTATUS_CNTL_MASK (3u << 16)
+#define AVIVO_D1VGA_CONTROL         0x0330
+#define AVIVO_D2VGA_CONTROL         0x0338
+#define   AVIVO_DVGA_CONTROL_MODE_ENABLE   (1u << 0)
+#define   AVIVO_DVGA_CONTROL_TIMING_SELECT (1u << 8)
+#define RADEON_VIPH_CONTROL         0x0c40
+#define   RADEON_VIPH_EN            (1u << 21)
+
+/* one copy through the window; *len = image length, 0 = no image */
+static uint8 *rom_copy_over_bar(struct RadeonState *rs, uint32 rom_size, uint32 *len)
+{
+    struct ExecIFace *IExec = rs->IExec;
+    struct PCIDevice *d = rs->pci;
+    uint32 bar_off = 0x10 + 4u * (uint32)rs->vram_bar;
+    uint32 bar_old = d->ReadConfigLong(bar_off);
+    uint32 rom_old = d->ReadConfigLong(PCI_CFG_ROM);
+    uint16 cmd_old = d->ReadConfigWord(PCI_CFG_COMMAND);
+    const volatile uint32 *win = (const volatile uint32 *)(APTR)rs->vram_base;
+    uint8 hdr[VBIOS_SIG_END + 3];
+    uint8 *buf = NULL;
+    uint32 n = 0;
+
+    *len = 0;
+    IExec->Forbid();
+    d->WriteConfigWord(PCI_CFG_COMMAND, 0);
+    d->WriteConfigLong(bar_off, 0);
+    d->WriteConfigLong(PCI_CFG_ROM, bar_old & PCI_ROM_ADDR_MASK);
+    d->WriteConfigWord(PCI_CFG_COMMAND, PCI_CMD_MEMORY);
+    d->WriteConfigLong(PCI_CFG_ROM, (bar_old & PCI_ROM_ADDR_MASK) | PCI_ROM_ENABLE);
+    __asm__ volatile("sync" ::: "memory");
+
+    /* header: 32-bit reads keep the byte order (big-endian load and store) */
+    for (uint32 i = 0; i < sizeof(hdr) / 4; i++) {
+        uint32 v = win[i];
+        hdr[i * 4 + 0] = (uint8)(v >> 24); hdr[i * 4 + 1] = (uint8)(v >> 16);
+        hdr[i * 4 + 2] = (uint8)(v >> 8);  hdr[i * 4 + 3] = (uint8)v;
+    }
+    if (hdr[0] == 0x55 && hdr[1] == 0xAA) {
+        n = (uint32)hdr[2] << 9;
+        if (n > rom_size)
+            n = rom_size;
+        n &= ~3u;
+        if (n >= 0x50)
+            buf = (uint8 *)radeon_kzalloc(n);
+        if (buf) {
+            uint32 *dst = (uint32 *)buf;
+            for (uint32 i = 0; i < n / 4; i++)
+                dst[i] = win[i];
+        } else
+            n = 0;
+    }
+
+    d->WriteConfigWord(PCI_CFG_COMMAND, 0);
+    d->WriteConfigLong(PCI_CFG_ROM, rom_old & ~PCI_ROM_ENABLE);
+    d->WriteConfigLong(bar_off, bar_old);
+    d->WriteConfigWord(PCI_CFG_COMMAND, cmd_old);
+    __asm__ volatile("sync" ::: "memory");
+    IExec->Permit();
+
+    if (!buf)
+        DRAD("VBIOS from card: ROM header %02x %02x (no 0x55 0xAA image)",
+             (unsigned)hdr[0], (unsigned)hdr[1]);
+    *len = n;
+    return buf;
+}
+
+static BOOL bios_read_pci_rom(struct RadeonState *rs)
+{
+    struct PCIDevice *d = rs->pci;
+    uint32 len = 0;
+    uint8 *buf;
+
+    if (!d || !rs->mmio_base || rs->vram_bar < 0 || !rs->vram_base) {
+        DRAD("VBIOS from card: no VRAM BAR for the ROM window");
+        return FALSE;
+    }
+    /* ROM BAR size, as pci_read_bases / RadeonHD.chip */
+    uint32 rom_old = d->ReadConfigLong(PCI_CFG_ROM);
+    d->WriteConfigLong(PCI_CFG_ROM, PCI_ROM_ADDR_MASK);
+    uint32 mask = d->ReadConfigLong(PCI_CFG_ROM) & PCI_ROM_ADDR_MASK;
+    d->WriteConfigLong(PCI_CFG_ROM, rom_old);
+    if (!mask) {
+        DRAD("VBIOS from card: the card has no expansion ROM BAR");
+        return FALSE;
+    }
+    uint32 rom_size = ~mask + 1u;
+    if (rom_size > rs->vram_aperture) {
+        DRAD("VBIOS from card: ROM (%lu KB) larger than the VRAM window",
+             (unsigned long)(rom_size >> 10));
+        return FALSE;
+    }
+    DRAD("VBIOS from card: expansion ROM %lu KB, read through the VRAM window at 0x%08lx",
+         (unsigned long)(rom_size >> 10), (unsigned long)rs->vram_base);
+    radeon_mmu_set_attrs(rs->IExec, rs->vram_base, rom_size, 0, MEMATTRF_CACHEINHIBIT);
+
+    /* radeon_read_bios() */
+    buf = rom_copy_over_bar(rs, rom_size, &len);
+
+    /* radeon_read_disabled_bios() */
+    if (!buf) {
+        BOOL ni = rs->family == RADEON_FAMILY_NI;
+        uint32 viph = ni ? 0 : rad_rreg32(rs, RADEON_VIPH_CONTROL);
+        uint32 bus  = rad_rreg32(rs, R600_BUS_CNTL);
+        uint32 d1   = rad_rreg32(rs, AVIVO_D1VGA_CONTROL);
+        uint32 d2   = rad_rreg32(rs, AVIVO_D2VGA_CONTROL);
+        uint32 vga  = rad_rreg32(rs, AVIVO_VGA_RENDER_CONTROL);
+        uint32 rom  = rad_rreg32(rs, R600_ROM_CNTL);
+
+        DRAD("VBIOS from card: enabling the ROM by registers (%s)",
+             ni ? "ni_read_disabled_bios" : "r700_read_disabled_bios");
+        if (!ni)
+            rad_wreg32(rs, RADEON_VIPH_CONTROL, viph & ~RADEON_VIPH_EN);
+        rad_wreg32(rs, R600_BUS_CNTL, bus & ~R600_BIOS_ROM_DIS);
+        rad_wreg32(rs, AVIVO_D1VGA_CONTROL, d1 & ~(AVIVO_DVGA_CONTROL_MODE_ENABLE |
+                                                   AVIVO_DVGA_CONTROL_TIMING_SELECT));
+        rad_wreg32(rs, AVIVO_D2VGA_CONTROL, d2 & ~(AVIVO_DVGA_CONTROL_MODE_ENABLE |
+                                                   AVIVO_DVGA_CONTROL_TIMING_SELECT));
+        rad_wreg32(rs, AVIVO_VGA_RENDER_CONTROL, vga & ~AVIVO_VGA_VSTATUS_CNTL_MASK);
+        rad_wreg32(rs, R600_ROM_CNTL, rom | R600_SCK_OVERWRITE);
+
+        buf = rom_copy_over_bar(rs, rom_size, &len);
+
+        if (!ni)
+            rad_wreg32(rs, RADEON_VIPH_CONTROL, viph);
+        rad_wreg32(rs, R600_BUS_CNTL, bus);
+        rad_wreg32(rs, AVIVO_D1VGA_CONTROL, d1);
+        rad_wreg32(rs, AVIVO_D2VGA_CONTROL, d2);
+        rad_wreg32(rs, AVIVO_VGA_RENDER_CONTROL, vga);
+        rad_wreg32(rs, R600_ROM_CNTL, rom);
+    }
+    if (!buf)
+        return FALSE;
+
+    rs->rom = buf;
+    rs->rom_size = len;
+    rs->rom_from_file = FALSE;
+    rs->bios_kind = radeon_bios_validate(buf, len);
+    DRAD("VBIOS from card: %lu bytes, kind=%s", (unsigned long)len,
+         rs->bios_kind == RADEON_BIOS_ATOM ? "ATOM" :
+         rs->bios_kind == RADEON_BIOS_NOT_ATOM ? "valid PC ROM, no ATOM" :
+         rs->bios_kind == RADEON_BIOS_NOT_X86 ? "not an x86 image" : "invalid");
+    if (rs->bios_kind != RADEON_BIOS_ATOM) {
+        radeon_bios_free(rs);
+        return FALSE;
+    }
+    return TRUE;
+}
+
 BOOL radeon_bios_read_from_card(struct RadeonState *rs)
 {
     uint8 hdr[VBIOS_SIG_END];
@@ -145,8 +327,10 @@ BOOL radeon_bios_read_from_card(struct RadeonState *rs)
         DRAD("VBIOS from card: not while another driver holds the card");
         return FALSE;
     }
+    if (rs->family == RADEON_FAMILY_EVERGREEN || rs->family == RADEON_FAMILY_NI)
+        return bios_read_pci_rom(rs);
     if (rs->family != RADEON_FAMILY_SI && rs->family != RADEON_FAMILY_CIK) {
-        DRAD("VBIOS from card: only Southern/Sea Islands so far");
+        DRAD("VBIOS from card: only HD 5000 and newer so far");
         return FALSE;
     }
     if (!rs->mmio_base) return FALSE;

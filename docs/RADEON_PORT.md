@@ -198,6 +198,22 @@ besteht den Selbsttest; möglicherweise werden auch Füllen/Kopieren schneller
 (gleiche Caches/Kanalverteilung). Nicht bewiesen, bis es auf der Karte läuft.
 Alte Einträge 0.34 ff. unverändert.
 
+**0.63 -- VBIOS auch für HD 5000/6000 (Evergreen, Northern Islands).**
+Noch ungetestet. Diese Chips haben kein ROM_INDEX/ROM_DATA; Linux liest
+dort das PCI-Erweiterungs-ROM (radeon_read_bios, bei Misserfolg
+radeon_read_disabled_bios: r700_/ni_read_disabled_bios). Da
+expansion.library kein ROM-Fenster liefert, wird der ROM-BAR für die Kopie
+wie in RadeonHD.chip (0x0102B514) über den VRAM-BAR gelegt: ROM-BAR-Größe
+bestimmen, Dekodierung aus, VRAM-BAR auf 0, ROM-BAR an die alte
+VRAM-BAR-Adresse, Dekodierung und ROM an, über die CPU-Adresse des
+VRAM-BAR lesen, alles zurück (unter Forbid). Liefert das kein 0x55 0xAA,
+zweiter Versuch nach der Linux-Freischaltung (BUS_CNTL BIOS_ROM_DIS aus,
+VGA-Modus aus, ROM_CNTL SCK_OVERWRITE, danach alles zurück). Mit dem VBIOS
+laufen ATOM und der Moduswechsel (DCE4/5 war im kms-Teil schon vorhanden):
+EDID, Modi des Monitors, 8-Bit-Palette. Unverändert für DCE4/5: keine
+Beschleunigung, kein DPM (Starttakt), Watermarks der Firmware, kein Ton.
+Southern/Sea Islands lesen das VBIOS weiter über ROM_INDEX/ROM_DATA.
+
 **0.62 -- Diagnose für HDMI-Ton (nur Log, kein anderes Verhalten).**
 Ergänzung (noch ungetestet auf der Karte): vollständige Ton-Diagnose, Anzeige-Seite und
 HD-Audio-Codec, damit jedes Log den ganzen Ton-Zustand enthält.
@@ -266,6 +282,12 @@ HD-Audio-Codec, damit jedes Log den ganzen Ton-Zustand enthält.
   16:9), Samples freigegeben; Bild unverändert. Hörbarer Ton braucht noch die
   HD-Audio-Seite (Controller liest nur Nullen, vermutlich D3 -- ein
   AHI-Treiber muss die Funktion wie Linux auf D0 setzen).
+- Fehler behoben (HD 6950/Cayman, Log vom 2.12.): Auf Karten ohne gelesenes
+  VBIOS (Evergreen/Northern Islands) war die Zeitbasis nicht geöffnet; die
+  Reset-Wartezeit der HD-Audio-Abfrage lief dadurch endlos, InitCard kam nie
+  zurück, nach dem Kickstart kein Bild. Jetzt öffnet die Abfrage die Zeitbasis
+  selbst (sonst rührt sie den Controller nicht an), und alle Wartezeiten dort
+  sind zusätzlich nach Schritten begrenzt.
 - Ton-Diagnose: ACR „auto send“ richtig angezeigt, AFMT-Status als
   „Audio-Stream vom HD-Audio-Controller“ benannt, vor dem ersten
   Moduswechsel „no DIG assigned yet“ statt „DIG-1“.

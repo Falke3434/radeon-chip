@@ -35,7 +35,7 @@
  * the major number, lib_Revision the minor one. */
 #define RCHIP_VER_MAJOR  0
 #define RCHIP_VER_MINOR  60
-#define RCHIP_VERSION    "0.62"
+#define RCHIP_VERSION    "0.63"
 
 /* Board type for BoardInfo->BoardType: a value outside Hyperion's
  * reserved range; display only. */

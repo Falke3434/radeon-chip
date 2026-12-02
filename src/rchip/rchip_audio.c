@@ -397,8 +397,8 @@ static BOOL corb_cmd(uint32 verb, uint32 *res)
     corb[wp] = le32(verb);
     hx->CacheClearE((APTR)&corb[wp], 4, CACRF_ClearD);
     h_ww(HDA_CORBWP, (uint16)wp);
-    unsigned long t0 = radeon_jiffies();
-    while (radeon_jiffies() - t0 < 50) {
+    /* up to 50 ms; counted in steps, so it ends even without a clock */
+    for (int t = 0; t < 5000; t++) {
         if ((h_rw(HDA_RIRBWP) & 0xff) != rirb_rp) {
             rirb_rp = (rirb_rp + 1) & 0xff;
             hx->CacheClearE((APTR)&rirb[rirb_rp * 2], 8, CACRF_InvalidateD);
@@ -579,8 +579,7 @@ static void hda_codec(unsigned cad)
 /* snd_hdac_bus_enter/exit_link_reset(): wait up to 100 ms for CRST */
 static BOOL crst_wait(BOOL want)
 {
-    unsigned long t0 = radeon_jiffies();
-    while (radeon_jiffies() - t0 < 100) {
+    for (int t = 0; t < 200; t++) {     /* 200 x 0.5 ms, ends without a clock too */
         if (((h_rb(HDA_GCTL) & GCTL_CRST) != 0) == want)
             return TRUE;
         radeon_udelay(500);
@@ -602,6 +601,12 @@ static void rchip_audio_hda(struct RadeonState *rs, struct PCIDevice *d, uint32 
     }
     if (size < 0x80) {
         DRAD("audio: register BAR too small (%lu bytes)", (unsigned long)size);
+        return;
+    }
+    /* the waits below need the time base; without a VBIOS (no ATOM) it is
+     * not opened yet -- in 0.62 that made the reset wait endless */
+    if (!radeon_time_open(IExec)) {
+        DRAD("audio: no time base: controller not touched");
         return;
     }
     /* MMIO: cache-inhibited + guarded, like the register BAR of the GPU */
@@ -659,12 +664,14 @@ static void rchip_audio_hda(struct RadeonState *rs, struct PCIDevice *d, uint32 
         DRAD("audio: controller reset timed out (GCTL 0x%08lx)", (unsigned long)h_rl(HDA_GCTL));
         goto out;
     }
-    unsigned long t0 = radeon_jiffies();
     uint16 mask;
-    while (!(mask = h_rw(HDA_STATESTS)) && radeon_jiffies() - t0 < 50)
+    int waited = 0;
+    while (!(mask = h_rw(HDA_STATESTS)) && waited < 100) {  /* up to 50 ms */
         radeon_udelay(500);
-    DRAD("audio: controller out of reset, codec mask 0x%04x (after %lu ms)",
-         (unsigned)mask, (unsigned long)(radeon_jiffies() - t0));
+        waited++;
+    }
+    DRAD("audio: controller out of reset, codec mask 0x%04x (after %d.%d ms)",
+         (unsigned)mask, waited / 2, (waited & 1) * 5);
     if (!mask) {
         DRAD("audio: no codec on the link (HDMI codec missing or not powered)");
         goto out;
