@@ -25,7 +25,9 @@ und docs/0.64-status.txt fuer Details und offene Punkte.
     Bonaire: HD 7790, R7 260/260X; Hawaii: R9 290/290X.
     Grundlegende Bildausgabe; keine native CIK-Beschleunigung/DPM.
 
-  radeon.chip    - optionaler Universal-Build (GPU=ALL)
+  radeon.chip    - optionaler Universal-Build, nur fuer HD 5000 noetig.
+    Nicht im normalen Build; separat bauen mit
+    ./radeon_probe_os4_build.sh atom ALL
     Auch Evergreen HD 5000 (Cedar, Redwood, Juniper, Cypress,
     Hemlock); grundlegende Bildausgabe. Enthaelt auch NI/SI/CIK.
     Nicht gemeinsam mit einem Familienmodul aktivieren.

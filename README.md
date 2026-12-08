@@ -22,32 +22,55 @@ No proprietary implementation is incorporated.
 
 ## Driver modules and supported graphics cards
 
-One shared source tree, three family-specific Kickstart modules. Select by
-**GPU chip**, not just the marketed series name: AMD reused model names and
-sold rebadged chips across multiple series. The PCI-ID table and family mapping
-in `src/radeon/radeon_ids.c` and `src/radeon/radeon_pci.c` determine selection.
+One source tree, three driver modules - one per GPU family. Choose the
+module by the **GPU chip** of your card, not by its marketing name: AMD
+sold the same chip under several names. If unsure, `radeon_probe` shows
+the chip.
 
-| Module | GPU family / chip | Example graphics cards | Current support |
+| Module | GPU family | Support |
+|---|---|---|
+| `radeon_ni.chip` | Northern Islands (HD 6000) | Cayman: full; other NI chips: picture only |
+| `radeon_si.chip` | Southern Islands (HD 7000, R7, R9) | full |
+| `radeon_cik.chip` | Sea Islands (HD 7790, R7 260, R9 290) | picture only |
+| `radeon.chip` | all of the above plus Evergreen (HD 5000) | optional, only for HD 5000; not in the normal build (see below) |
+
+**full** = 2D and composite acceleration, GART, power management (DPM) and
+Mesa support (RadeonHD_RM.resource).
+**picture only** = Workbench and screen modes, no acceleration or DPM.
+
+The normal build produces only the three family modules. The universal
+`radeon.chip` is needed only for HD 5000 (Evergreen) cards and is built
+separately with `./radeon_probe_os4_build.sh atom ALL`.
+
+### Graphics cards
+
+| Graphics card | GPU chip | Module | Status |
 |---|---|---|---|
-| `radeon_ni.chip` | Northern Islands / Cayman | HD 6950, HD 6970; HD 6990 (dual GPU, multi-GPU not supported) | Native VLIW4 2D/compositing, DMA, GART, RM and DPM; HD 6950 hardware-tested during development |
-| `radeon_ni.chip` | Northern Islands / Barts, Turks, Caicos | HD 6790/6850/6870, HD 6570/6670, HD 6450 | Basic display; Cayman acceleration does not imply support on these chips; untested |
-| `radeon_si.chip` | Southern Islands / Tahiti | HD 7950/7970, R9 280/280X | SI acceleration, GART, DPM, Mesa RM; untested on these models |
-| `radeon_si.chip` | Southern Islands / Pitcairn | HD 7850/7870, R7 265, R9 270/270X | SI acceleration, GART, DPM, Mesa; R9 270X tested |
-| `radeon_si.chip` | Southern Islands / Cape Verde | HD 7750/7770, R7 250X | SI acceleration, GART, DPM, Mesa RM; untested |
-| `radeon_si.chip` | Southern Islands / Oland | R7 240/250 (Oland variants) | SI acceleration, GART, DPM, Mesa RM; untested |
-| `radeon_si.chip` | Southern Islands / Hainan | Hainan-based mobile variants | Family recognized; no display controller (CRTC), no confirmed Workbench support |
-| `radeon_cik.chip` | Sea Islands / Bonaire | HD 7790, R7 260/260X | Basic display only; no native CIK CP, GART acceleration or DPM; untested |
-| `radeon_cik.chip` | Sea Islands / Hawaii | R9 290/290X | Basic display only; no native CIK CP, GART acceleration or DPM; untested |
-| `radeon.chip` (optional ALL build) | Evergreen / Cedar, Redwood, Juniper, Cypress, Hemlock | HD 5450/5550/5570/5670/5750/5770/5830/5850/5870/5970 | Basic display path, untested; includes the three families above as well |
+| HD 6950, HD 6970, HD 6990 ¹ | Cayman | `radeon_ni.chip` | full - **tested (HD 6950)** |
+| HD 6790, 6850, 6870 | Barts | `radeon_ni.chip` | picture only, untested |
+| HD 6570, 6670 | Turks | `radeon_ni.chip` | picture only, untested |
+| HD 6450 | Caicos | `radeon_ni.chip` | picture only, untested |
+| HD 7950, 7970, R9 280, 280X | Tahiti | `radeon_si.chip` | full, untested |
+| HD 7850, 7870, R7 265, R9 270, 270X | Pitcairn | `radeon_si.chip` | full - **tested (R9 270X)** |
+| HD 7750, 7770, R7 250X | Cape Verde | `radeon_si.chip` | full, untested |
+| R7 240, R7 250 (Oland variants) | Oland | `radeon_si.chip` | full, untested |
+| HD 7790, R7 260, 260X | Bonaire | `radeon_cik.chip` | picture only, untested |
+| R9 290, 290X | Hawaii | `radeon_cik.chip` | picture only, untested |
+| HD 5450 - HD 5970 | Evergreen | `radeon.chip` | picture only, untested |
 
-Older discrete X1000, HD 2000–4000 chips can be detected by the ALL build,
-but working display is not confirmed. Tonga, Fiji, Polaris, Vega, Navi and
-newer GPUs are not supported. Integrated/APU GPUs are not supported.
-The driver uses one supported PCI display controller and one active display
-output at a time; it initially selects the first connector with a valid EDID.
-RadeonInfo can rescan and request a guarded single-output switch when the
-current Workbench resolution is supported by the target monitor. No CrossFire
-or multi-GPU support. A model listed here is not a guarantee of working hardware.
+¹ HD 6990: dual GPU; only one GPU is used.
+
+**Not supported:** Hainan (mobile chip without display output), X1000 and
+HD 2000-4000 (detected by `radeon.chip`, picture not confirmed), Tonga,
+Fiji, Polaris, Vega, Navi and newer, integrated/APU graphics, CrossFire and
+multi-GPU.
+
+**Displays:** one active output at a time; the driver starts with the first
+connector that delivers an EDID. RadeonInfo can rescan and switch to another
+monitor if it supports the current Workbench resolution.
+
+A card listed here is not a guarantee that it works. "Tested" means tested
+in QEMU (AmigaOne) with VFIO passthrough during development.
 
 ## Features
 
@@ -97,7 +120,7 @@ Keep your existing driver and boot entry as a fallback.
    | NI / HD 6950 | `MODULE Kickstart/radeon_ni.chip` |
    | SI / R9 270X | `MODULE Kickstart/radeon_si.chip` |
    | CIK / R9 290 | `MODULE Kickstart/radeon_cik.chip` |
-   | Evergreen / optional universal build | `MODULE Kickstart/radeon.chip` |
+   | Evergreen / HD 5000 (only with the separately built universal module) | `MODULE Kickstart/radeon.chip` |
 
    All family files may remain on disk, but do not activate all of them
    in one boot entry. Although only the matching resident claims the GPU,
