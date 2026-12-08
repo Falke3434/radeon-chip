@@ -1,186 +1,88 @@
-radeon.chip - freier Picasso96-Treiber fuer ATI/AMD-Radeon-Karten
-==================================================================
+radeon.chip 0.64 - freier Picasso96-Treiber fuer AmigaOS 4.1 PPC
+================================================================
+Experimentelle Version. Nutzung auf eigene Gefahr. Alle Erweiterungen
+seit 0.63 sind in diesem Release zusammengefasst. Siehe CHANGELOG.md
+und docs/0.64-status.txt fuer Details und offene Punkte.
 
-Testversion. Der Treiber zeigt die Workbench an, laedt die Farbtabelle
-und stellt die Bildschirmmodi des Monitors ein (aus dessen EDID-Daten).
-Hardware-Mauszeiger (ab HD 5000). Bei HD 7000 / R7 / R9 200 (Southern
-Islands) ausserdem 2D-Beschleunigung und Compositing ueber die 3D-Einheit,
-GART (Grafikkarte greift auf den Hauptspeicher zu), 3D mit kas1es
-mesa.library und dynamische Energieverwaltung (Takte nach Last, Luefter
-nach Temperatur, wie unter Linux). Was welche Karte bekommt, steht in
-Punkt 1. Ohne HDMI-Ton.
+1. Welches Chip-Modul fuer welche Grafikkarte?
+----------------------------------------------
+  radeon_ni.chip  - Northern Islands (HD 6000)
+    Cayman: HD 6950, 6970, 6990 (kein Multi-GPU-Betrieb).
+    Barts: HD 6790, 6850, 6870; Turks: HD 6570, 6670;
+    Caicos: HD 6450. Cayman: native 2D/VLIW4, DMA, Composite,
+    GART, RM und DPM. Andere NI-Chips: grundlegende Bildausgabe.
+    Cayman OpenGL benoetigt einen separaten Mesa-r600-Port.
 
+  radeon_si.chip  - Southern Islands (HD 7000 / R7 / R9)
+    Tahiti: HD 7950/7970, R9 280/280X;
+    Pitcairn: HD 7850/7870, R7 265, R9 270/270X;
+    Cape Verde: HD 7750/7770, R7 250X;
+    Oland: R7 240/250 (Oland-Varianten).
+    2D, Composite, GART, DPM und kompatible mesa.library.
+    Hainan wird erkannt, besitzt aber keine Display-CRTCs.
 
-1. Unterstuetzte Grafikkarten
------------------------------
+  radeon_cik.chip - Sea Islands (CIK)
+    Bonaire: HD 7790, R7 260/260X; Hawaii: R9 290/290X.
+    Grundlegende Bildausgabe; keine native CIK-Beschleunigung/DPM.
 
-Der Treiber unterstuetzt die Karten in zwei Stufen:
+  radeon.chip    - optionaler Universal-Build (GPU=ALL)
+    Auch Evergreen HD 5000 (Cedar, Redwood, Juniper, Cypress,
+    Hemlock); grundlegende Bildausgabe. Enthaelt auch NI/SI/CIK.
+    Nicht gemeinsam mit einem Familienmodul aktivieren.
 
-  Stufe 1 - Bild: Workbench, Bildschirmmodi, Farbtabelle, Mauszeiger.
-            Gezeichnet wird mit dem Prozessor.
-  Stufe 2 - zusaetzlich Beschleunigung und 3D: 2D-Beschleunigung und
-            Compositing ueber die 3D-Einheit, GART und Mesa
-            (mesa.library ueber RadeonHD_RM.resource), dazu die
-            Energieverwaltung (Punkt 4).
+Massgebend ist der GPU-Chip / die PCI-ID, nicht der Serienname.
+X1000, HD 2000-4000: erkannt, Bildausgabe nicht bestaetigt.
+Tonga, Fiji, Polaris, Vega, Navi und integrierte GPUs nicht unterstuetzt.
+R9 270X und HD 6950 wurden unter QEMU/VFIO getestet; weitere Modelle
+sind nicht automatisch hardwareverifiziert.
 
-Stufe 2 gibt es NUR fuer Southern Islands (HD 7000 / R7 / R9 200:
-Cape Verde, Pitcairn, Tahiti, Oland). Alle anderen Karten der Liste
-bekommen nur Stufe 1, also auch KEIN Mesa.
+2. Installation
+----------------
+Alten Kicklayout-Eintrag als Rueckfall unveraendert behalten.
+Passende Datei unter Originalnamen nach SYS:Kickstart/ kopieren.
+Kicklayout-Abschnitt kopieren (LABEL bis zum naechsten LABEL/Dateiende),
+neuen LABEL setzen, RadeonHD.chip-Zeile durch GENAU EINE passende
+Zeile ersetzen, z.B. bei HD 6950:
 
-Mit Bild und Moduswechsel (Stufe 1, sollten funktionieren):
+    MODULE Kickstart/radeon_ni.chip
 
-  HD 5000 (Evergreen)
-    HD 5450, 5550, 5570, 5670, 5750, 5770, 5830, 5850, 5870, 5970
+Alternativ fuer SI: MODULE Kickstart/radeon_si.chip
+Fuer CIK: MODULE Kickstart/radeon_cik.chip
+Fuer Universal: MODULE Kickstart/radeon.chip
+Keine Umbenennung. Nicht alle Module in einem Boot-Eintrag laden;
+SLB laedt alle aufgefuehrten Dateien, auch wenn nur eine aktiv wird.
+Neu starten und neuen Eintrag waehlen. Falls Workbench 640x480 nutzt,
+in Prefs/ScreenMode einen Radeon:-Modus auswaehlen und zuerst nur
+"Benutzen" (nicht "Speichern") anklicken.
 
-  HD 6000 (Northern Islands)
-    HD 6450, 6570, 6670, 6790, 6850, 6870, 6950, 6970, 6990
+3. Bauen und Werkzeuge
+-----------------------
+./radeon_probe_os4_build.sh baut standardmaessig die drei Familienmodule
+und RadeonInfo / radeon_probe nach dist/. Optional: atom NI/SI/CIK/ALL
+(jeweils eine Familie bzw. Universal-Build). Direkt mit make:
+    make -f Makefile.radeon chip-ni
+    make -f Makefile.radeon chip-si
+    make -f Makefile.radeon chip-cik
+    make -f Makefile.radeon chip GPU=ALL
+Ausgabe unter build/radeon/. Nur passende Dateien aus 0.64 verwenden.
+RadeonInfo und radeon_probe sind universell fuer alle Module.
 
-  HD 7000 / R7 / R9 200 (Southern Islands) -- Stufe 1 und 2, mit Mesa
-    HD 7750, 7770, R7 250X              (Cape Verde)
-    HD 7850, 7870, R7 265, R9 270/270X  (Pitcairn)
-    HD 7950, 7970, R9 280/280X          (Tahiti)
-    R7 240, R7 250                      (Oland)
+4. Energieverwaltung und Diagnose
+----------------------------------
+HIGH ist der Standard fuer NI/SI. AUTO waehlt SMC-Leistungsstufen,
+LOW erzwingt die niedrigste. In RadeonInfo aendern oder z.B.:
+    SetEnv SAVE radeon.chip/dpm_level high
+Cayman: alle drei Taktstufen waehrend Entwicklung beobachtet. Live-PWM,
+RPM, exakte GPU-Auslastung und thermische Drosselung nicht verifiziert.
+VBIOS-Luefterkurve ist nominal. HDMI-Konfiguration ist Displayseite,
+kein AHI-/HDA-Wiedergabetreiber. Cayman IRQ standardmaessig Polling.
 
-  HD 7790 / R7 260 / R9 290 (Sea Islands)
-    HD 7790, R7 260/260X                (Bonaire)
-    R9 290, R9 290X                     (Hawaii)
-
-  HD 5000, HD 6000 und Sea Islands: nur Stufe 1 (Bild, ohne
-  Beschleunigung, ohne Mesa).
-
-Erkannt, aber noch ohne Bild:
-    X1000-Serie, HD 2000, HD 3000, HD 4000
-
-Nicht unterstuetzt:
-    R9 285/380 (Tonga), R9 Fury, RX 400/500 (Polaris), Vega,
-    RX 5000 und neuer
-
-Getestet ist bisher nur eine R9 270X (Pitcairn) unter QEMU mit
-durchgereichter Karte. Jede Rueckmeldung mit einer anderen Karte hilft.
-
-
-2. Installation (ohne den bisherigen Treiber zu verlieren)
-----------------------------------------------------------
-
-Der normale Start mit RadeonHD.chip bleibt erhalten. radeon.chip wird
-als zweiter Eintrag im Kickstart-Menue angelegt.
-
-  1. radeon.chip nach SYS:Kickstart/ kopieren.
-
-  2. SYS:Kickstart/Kicklayout mit einem Texteditor oeffnen.
-     Den vorhandenen Abschnitt (ab LABEL bis zum naechsten LABEL bzw.
-     Dateiende) kopieren und ans Ende anhaengen.
-
-  3. Im angehaengten Abschnitt:
-       - LABEL umbenennen, z.B. in  LABEL Radeon-Test
-       - die Zeile  MODULE Kickstart/RadeonHD.chip
-         ersetzen durch  MODULE Kickstart/radeon.chip
-     Der erste Abschnitt bleibt unveraendert und damit der Standard.
-
-  4. Neu starten und im Boot-Menue "Radeon-Test" waehlen.
-
-Zurueck zum alten Treiber: einfach normal starten (erster Eintrag).
-
-
-3. Bildschirmmodus waehlen
---------------------------
-
-Beim ersten Start mit radeon.chip passt der gespeicherte Bildschirmmodus
-nicht (er gehoert zu RadeonHD.chip). Die Workbench erscheint dann in
-640x480.
-
-  - Prefs/ScreenMode oeffnen.
-  - Einen "Radeon:"-Modus mit 32 Bit waehlen (z.B. Radeon:1920x1080).
-  - Auf "Benutzen" klicken, NICHT auf "Speichern".
-    "Speichern" wuerde auch den normalen Start mit RadeonHD.chip
-    betreffen.
-
-
-4. Energieverwaltung und RadeonInfo
------------------------------------
-
-Bei Southern-Islands-Karten uebernimmt ab 0.60 der Mikrocontroller der
-Karte (SMC) die Takte, genau wie unter Linux (radeon, dpm=1): Die Karte
-startet in ihrem Grundzustand. Nach dem ersten Bildschirmmodus schaltet
-der Treiber in den Leistungszustand des VBIOS. Darin waehlt der SMC
-selbst die Stufe nach Last: im Leerlauf niedrige Takte und Spannung,
-unter Last bis zum Hoechsttakt. Den Luefter regelt der SMC nach der
-Luefter-Tabelle des VBIOS, ueber der Temperaturgrenze drosselt er.
-Laesst sich die Energieverwaltung nicht starten, setzt der Treiber die
-Takte wie bisher einmal fest auf den Leistungswert (steht im Log).
-
-Leistungsstufe (ab 0.60f, wie Linux power_dpm_force_performance_level):
-  high   Standard. Die Karte bleibt auf der hoechsten Stufe (R9 270X:
-         1070 / 1400 MHz), so schnell wie 0.59. Luefter und
-         Temperaturschutz regelt der SMC trotzdem.
-  auto   Der SMC waehlt die Stufe nach Last (Strom sparen). Unter
-         AmigaOS ist die Grafikkarte selbst in Spielen meist nur zu
-         10..25 % beschaeftigt, der SMC bleibt dann auf niedrigen Takten
-         und das System wirkt langsamer.
-  low    Immer die niedrigste Stufe.
-Umstellen in RadeonInfo, Seite "Clocks & voltages", Auswahl
-"Performance level": wirkt sofort. "Save" speichert die Wahl in
-ENVARC:radeon.chip/dpm_level; der Treiber liest sie nach jedem Start,
-sobald ENV: da ist (bis dahin gilt high). Ohne RadeonInfo geht es auch
-mit  SetEnv SAVE radeon.chip/dpm_level auto
-
-RadeonInfo (Doppelklick oder aus der Shell) zeigt in einem Fenster, was
-radeon.chip ueber die Karte weiss: Grafikkarte und VBIOS, Takte und
-Spannungen (aktuell, eingestellt, PowerPlay, Boot, Maximum), die
-Stufen der Energieverwaltung mit der gerade laufenden, Temperatur,
-Luefter (Regelung, Luefter-Tabelle) und Auslastung (einmal pro
-Sekunde), Speicher und Mesa-Belegung, den Bildschirmmodus. Es laeuft
-nur zusammen mit radeon.chip derselben Version.
-
-radeon_probe --hw schreibt dieselben Werte ins Log (Abschnitt "dynamic
-power management").
-
-
-5. Log holen
-------------
-
-Der Treiber schreibt alles, was er tut, in den Debug-Speicher des
-Systems. Dafuer braucht man keine serielle Verbindung.
-
-  1. Mit radeon.chip starten (Eintrag "Radeon-Test").
-  2. Den Test machen (z.B. Bildschirmmodus umstellen, siehe Punkt 3).
-  3. Eine Shell oeffnen und eingeben:
-
-       DumpDebugBuffer >RAM:radeon.log
-
-  4. RAM:radeon.log auf einen Datentraeger kopieren (USB-Stick,
-     FAT-Partition, Netzlaufwerk) und mitschicken.
-
-Wenn das Bild unleserlich oder schwarz ist:
-  Die Befehle funktionieren auch "blind". Auf der Workbench
-  Amiga-Taste + E druecken (Menue "Workbench / Befehl ausfuehren"),
-  dann eintippen:
-
-       DumpDebugBuffer >RAM:radeon.log
-
-  und Return druecken. Danach dasselbe mit
-
-       Copy RAM:radeon.log USB0:
-
-  (USB0: durch den Namen des eigenen Laufwerks ersetzen).
-  Dann normal mit RadeonHD.chip neu starten und die Datei abholen.
-
-Alternativ ueber die serielle Schnittstelle (echte Hardware oder QEMU
-mit "-serial stdio"): Die Zeilen mit [radeon.chip], [RadeonBoard] und
-[atom] sind die wichtigen.
-
-
-6. Was ins Log gehoert / was mitschicken
-----------------------------------------
-
-Bitte immer angeben:
-  - Grafikkarte (Hersteller, Modell, z.B. "Sapphire HD 7850 2 GB")
-  - Rechner (X5000, A1222, AmigaOne XE/SE, Pegasos2, Sam460,
-    QEMU mit Passthrough ...)
-  - Anschluss und Monitor (HDMI, DVI, DisplayPort, VGA; Monitormodell)
-  - was auf dem Bildschirm zu sehen war
-  - die Datei radeon.log
-
-Im Log stehen unter anderem: erkannter Chip, Speicher, gefundene
-Anschluesse, ob ein Monitor geantwortet hat, die Modusliste und jeder
-Schritt eines Moduswechsels.
+5. Fehlerberichte
+------------------
+Grafikkartenmodell, PCI-ID, Rechner/Emulator, Anschluss, Monitor,
+Aufloesung/Farbtiefe, Ablauf des Tests und Treiberversion angeben:
+    DumpDebugBuffer >RAM:radeon.log
+    radeon_probe --all >RAM:probe.txt
+Bei schwarzem Bild per Amiga+E blind ausfuehren oder serielle Logs
+nutzen. Alten Boot-Eintrag als Rueckfall behalten. Siehe README.md
+und docs/0.64-status.txt fuer Tests und Diagnose-Builds.

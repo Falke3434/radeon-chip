@@ -42,6 +42,7 @@
  */
 
 #include "rchip/rchip.h"
+#include "rchip/rchip_info.h"
 
 #define EG_GRPH_ENABLE                      0x6800
 #define EG_GRPH_CONTROL                     0x6804
@@ -289,6 +290,22 @@ void rchip_scanout_apply(struct RChip *rc)
     uint32 x0     = ((uint32)(rc->pan_x > 0 ? rc->pan_x : 0) + skew) & ~3u;
     uint32 y0     = (uint32)(rc->pan_y > 0 ? rc->pan_y : 0) & ~1u;
     uint32 y_end  = y0 + (vis_h > rc->height ? vis_h : rc->height);
+    if(rs->chip==CHIP_CAYMAN) {
+        uint32 vis_w=(vpsize>>16)&0x3fffu;
+        uint64 span=y_end?(uint64)(y_end-1)*pitch*bpp+(uint64)(skew+rc->scan_width)*bpp:0;
+        /* SetPanning can precede SetGC (SysMon switches depth and size).
+         * Never program the old viewport against a smaller new allocation. */
+        if((rc->mode_bpp && rc->mode_bpp!=bpp) || !pitch || !span ||
+           x0+vis_w>skew+rc->scan_width || skew+rc->scan_width>pitch ||
+           !rchip_mem_contains(rc,off&~255u,span)) {
+            if(rc->scan_applied) DCHIP("scanout: Cayman deferred incompatible/past-end surface (GC bpp %lu, bitmap bpp %lu, view %lux%lu)",
+                (unsigned long)rc->mode_bpp,(unsigned long)bpp,(unsigned long)vis_w,(unsigned long)vis_h);
+            rc->scan_applied=FALSE;
+            /* Disable only the plane; preserve the verified encoder/CRTC. */
+            rad_wreg32(rs,EG_GRPH_ENABLE+o,0);
+            return;
+        }
+    }
     uint32 ctl    = (rad_rreg32(rs, EG_GRPH_CONTROL + o) & EG_GRPH_CONTROL_KEEP_MASK)
                   | depth | (fmt << 8);         /* array mode 0: linear general */
 
@@ -300,6 +317,7 @@ void rchip_scanout_apply(struct RChip *rc)
         if (rc->scan_sig[i] != sig[i]) { same = FALSE; rc->scan_sig[i] = sig[i]; }
     if (same)
         return;
+    if(rs->chip==CHIP_CAYMAN && !rchip_accel_sync_checked(rc)) {rc->scan_applied=FALSE;return;}
     rc->scan_applied = TRUE;
 
     rad_wreg32(rs, vga_control[rc->crtc], 0);
@@ -385,19 +403,37 @@ static BOOL rchip_timing_from_modeinfo(const struct ModeInfo *mi, struct radeon_
 void rchip_mode_switch(struct RChip *rc, struct ModeInfo *mi)
 {
     static struct radeon_mode from_mi;
-    uint32 w = mi->Width, h = mi->Height;
+    struct radeon_mode target_mode, back_mode;
+    const struct radeon_mode *m;
+    uint32 w, h;
+    BOOL changed, set_ok = FALSE, back_ok = FALSE;
 
-    if (!rc->kms)
+    if (!rc || !mi || !rc->kms)
         return;
-    /* 0.61: monitor moved to another output (RadeonHD rhdHPDCheck at a
-     * mode switch): the mode is set again on the new output */
-    if (rc->dpms_level == DPMS_ON && radeon_kms_hpd_check(&rc->rs)) {
-        DCHIP("mode switch: monitor found on another output -- mode is set there");
-        rc->hw_w = rc->hw_h = 0;
+    w = mi->Width;
+    h = mi->Height;
+
+    /* Serialize KMS/AtomBIOS state with RadeonInfo connector requests and
+     * wait for both drawing engines before changing the active route. */
+    if (rc->accel_mutex) rc->IExec->MutexObtain(rc->accel_mutex);
+    if (!rchip_accel_idle_checked_locked(rc)) {
+        if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
+        DCHIP("mode switch: refused; GPU completion uncertain");
+        return;
     }
-    if (rc->hw_w == w && rc->hw_h == h)
+
+    changed = rc->dpms_level == DPMS_ON && radeon_kms_hpd_check(&rc->rs);
+    if (changed) {
+        DCHIP("mode switch: monitor found on another output -- mode is set there");
+        if (rc->rs.chip != CHIP_CAYMAN) rc->hw_w = rc->hw_h = 0;
+    }
+    if (!changed && rc->hw_w == w && rc->hw_h == h &&
+        (rc->rs.chip != CHIP_CAYMAN || radeon_kms_active())) {
+        if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
         return;
-    const struct radeon_mode *m = rchip_find_timing(rc, w, h);
+    }
+
+    m = rchip_find_timing(rc, w, h);
     if (!m && rchip_timing_from_modeinfo(mi, &from_mi)) {
         DCHIP("mode switch: %lux%lu not in the list, timing from graphics.library "
               "(%lu kHz, h %u/%u/%u, v %u/%u/%u)", (unsigned long)w, (unsigned long)h,
@@ -407,36 +443,121 @@ void rchip_mode_switch(struct RChip *rc, struct ModeInfo *mi)
     }
     if (!m) {
         DCHIP("mode switch: no usable timing for %lux%lu", (unsigned long)w, (unsigned long)h);
+        if (changed) {
+            radeon_kms_cancel_switch(&rc->rs);
+            back_mode = rc->hw_mode_ok ? rc->hw_mode : rc->fw_mode;
+            if (!radeon_kms_set_mode(&rc->rs, &back_mode))
+                DCHIP("mode switch: restoring old connector failed");
+            rc->scan_applied = FALSE;
+        }
+        if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
         return;
     }
-    if (radeon_kms_set_mode(&rc->rs, m)) {
-        rc->hw_w = w;
-        rc->hw_h = h;
-        rc->hw_mode = *m;
+
+    target_mode = *m;
+    if (radeon_kms_set_mode(&rc->rs, &target_mode)) {
+        set_ok = TRUE;
+        rc->hw_w = target_mode.hdisplay;
+        rc->hw_h = target_mode.vdisplay;
+        rc->hw_mode = target_mode;
         rc->hw_mode_ok = TRUE;
-        rchip_info_mode(m);
+    } else {
+        back_mode = rc->rs.chip == CHIP_CAYMAN && rc->hw_mode_ok
+                  ? rc->hw_mode : (rc->hw_mode_ok ? rc->hw_mode : rc->fw_mode);
+        DCHIP("mode switch to %lux%lu failed, setting %ux%u again",
+              (unsigned long)w, (unsigned long)h, back_mode.hdisplay, back_mode.vdisplay);
+        if (radeon_kms_set_mode(&rc->rs, &back_mode)) {
+            back_ok = TRUE;
+            rc->hw_w = back_mode.hdisplay;
+            rc->hw_h = back_mode.vdisplay;
+            rc->hw_mode = back_mode;
+            rc->hw_mode_ok = TRUE;
+        } else {
+            DCHIP("mode switch: restoring failed as well");
+        }
+    }
+    if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
+
+    if (set_ok) {
+        rchip_info_mode(&target_mode);
         rc->scan_applied = FALSE;           /* rewrite surface + viewport */
         rchip_cursor_restore(rc);
-        rchip_dpm_display(rc, m);           /* 0.60: watermarks, power state */
-        rchip_audio_after_modeset(rc);      /* 0.62: audio log, once */
+        rchip_dpm_display(rc, &target_mode);
+        rchip_audio_after_modeset(rc);
+        rchip_info_display_update(rc);
         return;
     }
-    const struct radeon_mode *back = rchip_find_timing(rc, rc->hw_w, rc->hw_h);
-    if (!back) back = &rc->fw_mode;
-    DCHIP("mode switch to %lux%lu failed, setting %ux%u again",
-          (unsigned long)w, (unsigned long)h, back->hdisplay, back->vdisplay);
-    if (radeon_kms_set_mode(&rc->rs, back)) {
-        rc->hw_w = back->hdisplay;
-        rc->hw_h = back->vdisplay;
-        rc->hw_mode = *back;
-        rc->hw_mode_ok = TRUE;
-        rchip_info_mode(back);
-        rchip_dpm_display(rc, back);
-    } else {
-        DCHIP("mode switch: restoring failed as well");
+    if (back_ok) {
+        rchip_info_mode(&back_mode);
+        rchip_dpm_display(rc, &back_mode);
+        rchip_info_display_update(rc);
     }
     rc->scan_applied = FALSE;
     rchip_cursor_restore(rc);
+}
+
+/* RadeonInfo manual output selection.  Keep the current Workbench mode
+ * and framebuffer; only switch if the target monitor advertises the same
+ * active resolution.  A failed probe/mode set restores the previous route. */
+uint32 rchip_display_select_connector(struct RChip *rc, int connector)
+{
+    struct radeon_mode old_mode, new_mode;
+    struct radeon_connector_info selected;
+    const struct radeon_mode *target;
+    BOOL ok = FALSE;
+    if (!rc || !rc->kms || !rc->hw_mode_ok || rc->dpms_level != DPMS_ON)
+        return RCHIP_DISPLAY_RESULT_FAILED;
+    old_mode = rc->hw_mode;
+    if (rc->accel_mutex) rc->IExec->MutexObtain(rc->accel_mutex);
+    if (radeon_kms_get_connector_info(connector, &selected) && selected.active) {
+        if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
+        return RCHIP_DISPLAY_RESULT_OK;
+    }
+    if (!rchip_accel_idle_checked_locked(rc)) {
+        if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
+        DCHIP("display control: refused connector switch; GPU completion uncertain");
+        return RCHIP_DISPLAY_RESULT_FAILED;
+    }
+    if (!radeon_kms_select_connector(&rc->rs, connector)) {
+        if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
+        DCHIP("display control: connector %d is not connected or has no valid EDID", connector);
+        return RCHIP_DISPLAY_RESULT_NO_DEVICE;
+    }
+    target = radeon_kms_find_mode(rc->hw_w, rc->hw_h);
+    if (!target) {
+        radeon_kms_cancel_switch(&rc->rs);
+        (void)radeon_kms_set_mode(&rc->rs, &old_mode);
+        if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
+        DCHIP("display control: connector %d does not advertise current mode %lux%lu",
+              connector, (unsigned long)rc->hw_w, (unsigned long)rc->hw_h);
+        return RCHIP_DISPLAY_RESULT_NO_MODE;
+    }
+    new_mode = *target; /* KMS mode storage changes on the next connector scan. */
+    if (radeon_kms_set_mode(&rc->rs, &new_mode)) {
+        rc->hw_mode = new_mode;
+        rc->hw_mode_ok = TRUE;
+        rc->hw_w = new_mode.hdisplay;
+        rc->hw_h = new_mode.vdisplay;
+        rc->scan_applied = FALSE;
+        ok = TRUE;
+    } else {
+        /* radeon_kms_set_mode() restores the old connector metadata on
+         * failure; explicitly put its previous timing back on the CRTC. */
+        (void)radeon_kms_set_mode(&rc->rs, &old_mode);
+    }
+    if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
+    if (!ok) {
+        DCHIP("display control: connector %d mode commit failed; previous output restored", connector);
+        return RCHIP_DISPLAY_RESULT_FAILED;
+    }
+    rchip_info_mode(&new_mode);
+    rchip_scanout_apply(rc);
+    rchip_cursor_restore(rc);
+    rchip_dpm_display(rc, &new_mode);
+    rchip_audio_after_modeset(rc);
+    DCHIP("display control: active connector changed to index %d at %ux%u",
+          connector, new_mode.hdisplay, new_mode.vdisplay);
+    return RCHIP_DISPLAY_RESULT_OK;
 }
 
 /* 0.61: SetDPMSLevel.  Linux (DRM helper, legacy radeon): DPMS off =
@@ -453,7 +574,10 @@ void rchip_dpms(struct RChip *rc, ULONG level)
         return;
     if (!on)
         rchip_accel_sync(rc);
-    if (!radeon_kms_dpms(&rc->rs, on))
+    if (rc->accel_mutex) rc->IExec->MutexObtain(rc->accel_mutex);
+    BOOL ok = rchip_accel_idle_checked_locked(rc) && radeon_kms_dpms(&rc->rs, on);
+    if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
+    if (!ok)
         DCHIP("DPMS: switching the display %s failed", on ? "on" : "off");
     else
         DCHIP("DPMS: display switched %s", on ? "on" : "off");

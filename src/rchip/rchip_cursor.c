@@ -4,14 +4,20 @@
  * (DCE4 and newer).
  *
  * Cursor: Linux radeon_cursor.c, DCE4 branch: 64x64 ARGB image in VRAM
- * (4 KB aligned), CUR_CONTROL enable + mode 24.8 premultiplied + urgent
- * 1/2, surface address, position/hot spot/size, all under CUR_UPDATE
- * lock.  Position is in surface coordinates on AVIVO and newer
+ * (4 KB aligned), CUR_CONTROL enable + mode 24.8 + urgent 1/2, surface
+ * address, position/hot spot/size, all under CUR_UPDATE lock.  Mode 24.8
+ * NOT premultiplied (as RadeonHD.chip 3.7, CUR_CONTROL 0x301): the AISS
+ * truecolour pointer has straight alpha; the classic colours are opaque,
+ * where both modes give the same.  Position is in surface coordinates on AVIVO and newer
  * (radeon_cursor_move_locked adds the CRTC pan offset), i.e. bitmap
  * coordinates plus the surface skew of rchip_scanout.c.  Negative
  * positions use the hot spot register as clip origin, as Linux does.
  * The cursor engine reads the image as little-endian dwords 0xAARRGGBB;
  * the CPU writes them byte-reversed.
+ *
+ * Truecolour (AISS) pointer: bi+1638 (boardinfo_sprite_argb, see
+ * boardinfo.h), as RadeonHD.chip 3.7 and RadeonRX.chip use it.  Without
+ * it the classic image below.
  *
  * Picasso96 sprite image (bi->MouseImage): row 0 is a header; per row a data and a mask
  * word (16 bits wide, 32 bits for sprites wider than 16); colour index
@@ -30,6 +36,7 @@
 #define   EG_CURSOR_EN                  (1u << 0)
 #define   EG_CURSOR_MODE(x)             (((uint32)(x) & 0x3) << 8)
 #define   EG_CURSOR_24_8_PRE_MULT       2
+#define   EG_CURSOR_24_8_UNPREMULT      3
 #define   EG_CURSOR_URGENT_CONTROL(x)   (((uint32)(x) & 0x7) << 24)
 #define   EG_CURSOR_URGENT_1_2          4
 #define EG_CUR_SURFACE_ADDRESS          0x699c
@@ -63,11 +70,11 @@ static void cur_show(struct RChip *rc, BOOL on)
         rad_wreg32(&rc->rs, EG_CUR_SURFACE_ADDRESS_HIGH + o, (uint32)(a >> 32));
         rad_wreg32(&rc->rs, EG_CUR_SURFACE_ADDRESS + o, (uint32)a & 0xfffff000u);
         rad_wreg32(&rc->rs, EG_CUR_CONTROL + o, EG_CURSOR_EN |
-                   EG_CURSOR_MODE(EG_CURSOR_24_8_PRE_MULT) |
+                   EG_CURSOR_MODE(EG_CURSOR_24_8_UNPREMULT) |
                    EG_CURSOR_URGENT_CONTROL(EG_CURSOR_URGENT_1_2));
     } else {
         rad_wreg32(&rc->rs, EG_CUR_CONTROL + o,
-                   EG_CURSOR_MODE(EG_CURSOR_24_8_PRE_MULT) |
+                   EG_CURSOR_MODE(EG_CURSOR_24_8_UNPREMULT) |
                    EG_CURSOR_URGENT_CONTROL(EG_CURSOR_URGENT_1_2));
     }
     cur_lock(rc, FALSE);
@@ -91,7 +98,7 @@ static BOOL rchip_SetSprite(struct BoardInfo *bi, BOOL activate, RGBFTYPE format
 {
     (void)bi; (void)format;
     struct RChip *rc = g_rchip;
-    if (!rc || !rc->cursor_ok) return FALSE;
+    if (!rc || rc->resetting || !rc->cursor_ok) return FALSE;
     rc->cursor_on = activate;
     cur_show(rc, activate);
     return activate;
@@ -101,7 +108,7 @@ static void rchip_SetSpritePosition(struct BoardInfo *bi, WORD x, WORD y, RGBFTY
 {
     (void)format;
     struct RChip *rc = g_rchip;
-    if (!rc || !rc->cursor_ok) return;
+    if (!rc || rc->resetting || !rc->cursor_ok) return;
     /* Picasso96: x/y are bitmap coordinates; the cursor is placed relative
      * to the visible part: sprite_xpos = XPos - bi->XOffset,
      * sprite_ypos = YPos - bi->YOffset (P96 driver development docs,
@@ -115,8 +122,30 @@ static void rchip_SetSpriteImage(struct BoardInfo *bi, RGBFTYPE format)
 {
     (void)format;
     struct RChip *rc = g_rchip;
-    if (!rc || !rc->cursor_ok || !bi) return;
+    if (!rc || rc->resetting || !rc->cursor_ok || !bi) return;
     volatile uint32 *cur = (volatile uint32 *)rchip_cursor_cpu(rc);
+    const uint32 *argb = boardinfo_sprite_argb(bi);
+    if (argb) {
+        /* truecolour pointer: width/height from the low bytes of the two
+         * UWORDs (as RadeonHD.chip/RadeonRX.chip), pixels from +8, rows of
+         * width x 4 bytes; 0 x 0 hides the pointer (all transparent) */
+        uint32 hdr = argb[0], w = (hdr >> 16) & 0xffu, h = hdr & 0xffu;
+        uint32 cw = w > CUR_W ? CUR_W : w, ch = h > CUR_H ? CUR_H : h;
+        const uint32 *px = argb + 2;
+        for (uint32 row = 0; row < CUR_H; row++)
+            for (uint32 col = 0; col < CUR_W; col++) {
+                uint32 v = 0;
+                if (row < ch && col < cw) {
+                    v = px[row * w + col];
+                    v = (v >> 24) | ((v >> 8) & 0xff00u) | ((v << 8) & 0xff0000u) | (v << 24);
+                }
+                cur[row * CUR_W + col] = v;
+            }
+        cur_move(rc, (int)bi->MouseX + (int)rc->scan_skew, (int)bi->MouseY);
+        if (rc->cursor_on)
+            cur_show(rc, TRUE);
+        return;
+    }
     UBYTE *img = (UBYTE *)bi->MouseImage;
     UBYTE mw = bi->MouseWidth, mh = bi->MouseHeight;
     if (mw > CUR_W) mw = CUR_W;

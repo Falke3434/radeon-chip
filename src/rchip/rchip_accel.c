@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * rchip_accel.c -- 2D acceleration with the asynchronous DMA engine
- * (Southern Islands: Tahiti, Pitcairn, Cape Verde, Oland).
+ * (Southern Islands: Tahiti, Pitcairn, Cape Verde, Oland; since 0.64 also
+ * Cayman, Northern Islands).
  *
  * The DMA engine needs no microcode.  Ring setup as Linux
  * cayman_dma_resume() (radeon/ni_dma.c, used for Cayman and SI), with
@@ -48,14 +49,27 @@
  * Overlapping copies inside one bitmap (scrolling) go through a scratch
  * buffer in bands, with a wait between reading and writing.
  *
+ * Cayman (0.64): the ring setup above is Linux cayman_dma_resume() itself, the
+ * COPY packet is the dword form of cayman/evergreen_copy_dma.  The CONSTANT_FILL
+ * packet is taken over from SI; whether the Cayman engine executes it is NOT known
+ * (no nid.h/ni_dma.c in this tree) -- the self-test below answers it on the card:
+ * on any failure the engine is switched off and graphics.library draws, as before.
+ * Cayman has no 3D engine start here (VLIW4: other shaders, other CP setup), so
+ * only the DMA slots are replaced (rc->gfx2d stays FALSE; every 3D branch is
+ * guarded by it, the same path SI takes when its 3D engine does not start).
+ *
  * Register offsets: radeon sid.h / nid.h (DMA_*, SRBM), amdgpu
  * bif_3_0_d.h (HDP_MEM_COHERENCY_FLUSH_CNTL 0x1520 * 4 = 0x5480, same as
  * radeon sid.h) and oss_1_0_d.h (HDP_DEBUG0 0x0BCC * 4 = 0x2F30).
  */
 
 #include "rchip/rchip.h"
+#include "radeon/radeon_cayman_tiling.h"
+#include "radeon/radeon_cayman_raster.h"
+#include "radeon/radeon_cayman_vertex.h"
 #include <devices/timer.h>
 #include <exec/exectags.h>
+#include <graphics/composite.h>
 
 #define DMA_RB_CNTL                       0xd000
 #define   DMA_RB_ENABLE                   (1u << 0)
@@ -147,6 +161,48 @@ static void dma_stop(struct RChip *rc)
     rc->accel = FALSE;
 }
 
+/* Exec reset context: no locks, no new submissions. Wait only for
+ * hardware-visible packets; discard any not yet submitted with this boot. */
+BOOL rchip_accel_reset_quiesce(struct RChip *rc)
+{
+    struct RadeonState *rs = &rc->rs;
+    uint32 halt, cp, d0=0xffffffffu, d1=0xffffffffu, busy;
+    BOOL idle = FALSE;
+    if (rs->shared || rs->regs_dead) return FALSE;
+    if (rs->chip != CHIP_CAYMAN && (rs->chip < CHIP_TAHITI || rs->chip > CHIP_HAINAN))
+        return TRUE;
+    halt = rs->chip == CHIP_CAYMAN ? 0x14000000u : 0x15000000u;
+    for (unsigned i=0; i<100000; ++i) {
+        uint32 dma = rad_rreg32(rs, DMA_STATUS_REG);
+        uint32 ds1 = rad_rreg32(rs, DMA_STATUS_REG+0x800);
+        uint32 r = rad_rreg32(rs, 0x8700), w = rad_rreg32(rs, 0xc114);
+        busy = rad_rreg32(rs, 0x8010);
+        cp = rad_rreg32(rs, 0x86d8);
+        d0 = rad_rreg32(rs, DMA_RB_CNTL);
+        d1 = rad_rreg32(rs, DMA_RB_CNTL+0x800);
+        if (cp==0xffffffffu || d0==0xffffffffu || d1==0xffffffffu) return FALSE;
+        if (busy==0xffffffffu) break; /* still attempt engine halt */
+        if (!(busy & 0x80000000u) && ((cp & halt)==halt || (r!=0xffffffffu && r==w)) &&
+            (!(d0&1u) || (dma!=0xffffffffu && (dma&DMA_IDLE))) &&
+            (!(d1&1u) || (ds1!=0xffffffffu && (ds1&DMA_IDLE)))) {
+            idle = TRUE; break;
+        }
+        radeon_udelay(1);
+    }
+    /* Stop both DMA rings and the CP before removing any GART translation.
+     * Do not perform a full GPU reset or release any DMA pages here. */
+    rad_wreg32(rs, DMA_RB_CNTL, d0 & ~1u);
+    rad_wreg32(rs, DMA_RB_CNTL+0x800, d1 & ~1u);
+    rad_wreg32(rs, 0x86d8, halt);
+    rad_wreg32(rs, 0x8540, 0);
+    cp=rad_rreg32(rs, 0x86d8);
+    d0=rad_rreg32(rs, DMA_RB_CNTL);
+    d1=rad_rreg32(rs, DMA_RB_CNTL+0x800);
+    rc->accel = rc->gfx = rc->gfx2d = FALSE;
+    return idle && cp!=0xffffffffu && d0!=0xffffffffu && d1!=0xffffffffu &&
+           (cp&halt)==halt && !(d0&1u) && !(d1&1u);
+}
+
 static uint32 ring_rptr(struct RChip *rc)
 {
     return (rad_rreg32(&rc->rs, DMA_RB_RPTR) >> 2) & (RING_DW - 1);
@@ -170,14 +226,23 @@ static void ring_commit(struct RChip *rc)
     rc->ring_busy = TRUE;
 }
 
-static BOOL ring_timeout(struct RChip *rc, unsigned long t0, uint32 rptr)
+/* Hung only when the read pointer does not move for RADEON_LOCKUP_MS
+ * (Linux radeon_ring_test_lockup), not after a fixed time. */
+static BOOL ring_timeout(struct RChip *rc, unsigned long *t0, uint32 *last, uint32 rptr)
 {
-    if (radeon_jiffies() - t0 <= 500)
+    unsigned long now = radeon_jiffies();
+    if (rptr != *last) {
+        *last = rptr;
+        *t0 = now;
         return FALSE;
-    DCHIP("accel: DMA engine timeout (rptr %lu, wptr %lu, status 0x%08lx) "
-          "-- acceleration off", (unsigned long)rptr,
+    }
+    if (now - *t0 <= RADEON_LOCKUP_MS)
+        return FALSE;
+    DCHIP("accel: DMA engine timeout (no progress for %lu ms; rptr %lu, wptr %lu, status 0x%08lx) "
+          "-- acceleration off", (unsigned long)RADEON_LOCKUP_MS, (unsigned long)rptr,
           (unsigned long)(rc->ring_wptr & (RING_DW - 1)),
           (unsigned long)rad_rreg32(&rc->rs, DMA_STATUS_REG));
+    rc->dma_fault=TRUE;
     dma_stop(rc);
     return TRUE;
 }
@@ -189,20 +254,26 @@ static BOOL ring_kick_wait(struct RChip *rc)
 {
     struct RadeonState *rs = &rc->rs;
 
+    if(rc->dma_fault) return FALSE;
     ring_commit(rc);
     if (!rc->ring_busy)
         return TRUE;
     uint32 want = rc->ring_wptr & (RING_DW - 1);
     unsigned long t0 = radeon_jiffies();
+    uint32 last = ring_rptr(rc);
     for (;;) {
         uint32 rptr = ring_rptr(rc);
         if (rptr == want && (rad_rreg32(rs, DMA_STATUS_REG) & DMA_IDLE))
             break;
-        if (ring_timeout(rc, t0, rptr))
+        if (ring_timeout(rc, &t0, &last, rptr))
             return FALSE;
     }
-    rad_wreg32(rs, HDP_DEBUG0, 1);
-    (void)rad_rreg32(rs, HDP_DEBUG0);
+    /* NI uses the documented HDP coherency register, as its CP fence
+     * and Linux ring commit do. Keep the existing SI path unchanged. */
+    uint32 hdp=rs->chip==CHIP_CAYMAN?HDP_MEM_COHERENCY_FLUSH_CNTL:HDP_DEBUG0;
+    rad_wreg32(rs, hdp, 1);
+    (void)rad_rreg32(rs, hdp);
+    ppc_sync();
     rc->ring_busy = FALSE;
     rc->ring_rptr_seen = want;
     return TRUE;
@@ -212,6 +283,7 @@ static BOOL ring_kick_wait(struct RChip *rc)
  * has fetched far enough. */
 static BOOL ring_reserve(struct RChip *rc, uint32 n)
 {
+    if(rc->dma_fault) return FALSE;
     uint32 need = n + 16;
     /* last read pointer seen: the engine is at least that far */
     uint32 used = (rc->ring_wptr - rc->ring_rptr_seen) & (RING_DW - 1);
@@ -219,13 +291,14 @@ static BOOL ring_reserve(struct RChip *rc, uint32 n)
         return TRUE;
     ring_commit(rc);
     unsigned long t0 = radeon_jiffies();
+    uint32 last = rc->ring_rptr_seen;
     for (;;) {
         uint32 rptr = ring_rptr(rc);
         rc->ring_rptr_seen = rptr;
         used = (rc->ring_wptr - rptr) & (RING_DW - 1);
         if (RING_DW - used > need)
             return TRUE;
-        if (ring_timeout(rc, t0, rptr))
+        if (ring_timeout(rc, &t0, &last, rptr))
             return FALSE;
     }
 }
@@ -244,34 +317,45 @@ static void gfx_lost(struct RChip *rc)
  * mode switch). */
 /* Both engines finished and their writes visible to the CPU: before any
  * CPU access to card memory (WaitBlitter, the CPU fallbacks, FreeCardMem). */
-void rchip_accel_sync(struct RChip *rc)
+BOOL rchip_accel_idle_checked_locked(struct RChip *rc)
 {
-    if (!rc || (!(rc->accel && rc->ring_busy) && !rc->gfx2d))
-        return;
-    if (rc->accel_mutex) rc->IExec->MutexObtain(rc->accel_mutex);
-    if (rc->accel && rc->ring_busy)
-        ring_kick_wait(rc);
-    if (rc->gfx2d && !radeon_si_gfx_sync(&rc->rs))
-        gfx_lost(rc);
-    if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
+    if(!rc || rc->dma_fault || rc->ni_gpu_fault) return FALSE;
+    /* ring_pending is not necessarily reflected in ring_busy yet. */
+    if(rc->accel && (rc->ring_pending || rc->ring_busy) && !ring_kick_wait(rc)) return FALSE;
+    if(rc->rs.chip==CHIP_CAYMAN && rc->gfx) {
+        if(!radeon_cayman_raster_sync(&rc->rs)) {
+            rc->ni_rm_ready=FALSE; rc->ni_gpu_fault=TRUE; rc->nodraw++;
+            DCHIP("cayman: CP completion uncertain; refuse reuse of GPU allocations");
+            return FALSE;
+        }
+    }
+    if(rc->gfx2d && !radeon_si_gfx_sync(&rc->rs)) { gfx_lost(rc); return FALSE; }
+    return TRUE;
 }
+BOOL rchip_accel_sync_checked(struct RChip *rc)
+{
+    if(!rc) return TRUE;
+    if(rc->resetting) return FALSE;
+    if (rc->accel_mutex) rc->IExec->MutexObtain(rc->accel_mutex);
+    BOOL ok=rchip_accel_idle_checked_locked(rc);
+    if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
+    return ok;
+}
+void rchip_accel_sync(struct RChip *rc) { (void)rchip_accel_sync_checked(rc); }
 
-/* 0.60: both engines idle, for a caller that already holds accel_mutex
- * (the DPM code waits here before it changes clocks, as Linux waits for
- * the rings to drain in radeon_dpm_change_power_state_locked) */
+/* Compatibility for callers without an error-return API. */
 void rchip_accel_idle_locked(struct RChip *rc)
 {
-    if (!rc)
-        return;
-    if (rc->accel && rc->ring_busy)
-        ring_kick_wait(rc);
-    if (rc->gfx2d && !radeon_si_gfx_sync(&rc->rs))
-        gfx_lost(rc);
+    (void)rchip_accel_idle_checked_locked(rc);
 }
 
 /* before the DMA engine touches card memory: the 3D engine is done */
 static void gfx_idle(struct RChip *rc)
 {
+    if (radeon_cayman_raster_pending(&rc->rs) && !radeon_cayman_raster_sync(&rc->rs)) {
+        rc->ni_rm_ready=FALSE; rc->ni_gpu_fault=TRUE;
+        rc->nodraw++;
+    }
     if (rc->gfx2d && !radeon_si_gfx_sync(&rc->rs))
         gfx_lost(rc);
 }
@@ -468,41 +552,262 @@ static void flusher_main(void)
     }
     rc->flush_sig = 1UL << sig;
     rc->flusher_up = TRUE;
-    radeon_si_gfx_set_batch(&rc->rs, GFX_BATCH);
+    if (rc->rs.chip==CHIP_CAYMAN) radeon_cayman_raster_batch(&rc->rs,GFX_BATCH);
+    else radeon_si_gfx_set_batch(&rc->rs, GFX_BATCH);
     DCHIP("flush: trailing flush task running (%u draws per start, %u us)",
-          (unsigned)GFX_BATCH, (unsigned)FLUSH_US);
-    for (;;) {
+          (unsigned)(rc->rs.chip==CHIP_CAYMAN?NI_RASTER_BATCH:GFX_BATCH), (unsigned)FLUSH_US);
+    while (!rc->resetting) {
         IExec->Wait(rc->flush_sig);
+        if (rc->resetting) return;
         tr->Request.io_Command = TR_ADDREQUEST;
         tr->Time.Seconds = 0;
         tr->Time.Microseconds = FLUSH_US;
         IExec->DoIO((struct IORequest *)tr);
+        if (rc->resetting) return;
         if (rc->accel_mutex) IExec->MutexObtain(rc->accel_mutex);
         rc->flush_armed = FALSE;
-        radeon_si_gfx_flush(&rc->rs, TRUE);
+        if(rc->rs.chip==CHIP_CAYMAN) {
+            if(radeon_cayman_raster_pending(&rc->rs)) gfx_idle(rc);
+        } else radeon_si_gfx_flush(&rc->rs, TRUE);
         if (rc->accel_mutex) IExec->MutexRelease(rc->accel_mutex);
     }
 }
 
 /* after a successful draw, accel_mutex held */
+#ifndef CAYMAN_SAFE_SYNC
+#define CAYMAN_SAFE_SYNC 0
+#endif
 static void gfx_arm(struct RChip *rc)
 {
+    if (rc->resetting) return;
+    if(rc->rs.chip==CHIP_CAYMAN && !radeon_cayman_render_ok(&rc->rs)) {
+        rc->ni_gpu_fault=TRUE; rc->ni_rm_ready=FALSE; return;
+    }
+    if(CAYMAN_SAFE_SYNC && rc->rs.chip==CHIP_CAYMAN) {
+        (void)rchip_accel_idle_checked_locked(rc);
+        return;
+    }
     if (!rc->flusher_tried) {
         rc->flusher_tried = TRUE;
-        rc->flusher = rc->IExec->CreateTaskTags("radeon.chip flush", 5,
+        rc->flusher = rc->IExec->CreateTaskTags(RCHIP_LIB_NAME " flush", 5,
                                                 (CONST_APTR)flusher_main, 16384, TAG_END);
         if (!rc->flusher)
             DCHIP("flush: no task -- draws are started one by one");
     }
-    if (rc->flusher_up && rc->flusher && !rc->flush_armed && radeon_si_gfx_pending(&rc->rs)) {
+    if (rc->flusher_up && rc->flusher && !rc->flush_armed && (rc->rs.chip==CHIP_CAYMAN?radeon_cayman_raster_pending(&rc->rs):radeon_si_gfx_pending(&rc->rs))) {
         rc->flush_armed = TRUE;
         rc->IExec->Signal(rc->flusher, rc->flush_sig);
     }
 }
 
+/* Cayman raster path: raw framebuffer bytes, one native CB ROP draw,
+ * independent of Mesa and of the GCN shader state. Use private surfaces
+ * so overlap (including non-copy minterms) is safe and the original
+ * destination is unchanged until the final CP DMA commit. */
+/* Validate all known VRAM rectangles, including the ones that fall back
+ * to graphics.library. RAM allocations are owned by the caller; validate
+ * only pitch/32-bit address arithmetic, never pretend to know their size. */
+static BOOL checked_rect(struct RChip *rc,const struct RenderInfoChip *ri,
+        int32 x,int32 y,uint32 w,uint32 h,unsigned bpp,uint64 *gpu)
+{
+    if(!ri || !ri->Memory || x<0 || y<0 || !w || !h || !bpp || bpp>4) return FALSE;
+    uint64 pitch=ri->BytesPerRow, xp=(uint64)(uint32)x*bpp, rb=(uint64)w*bpp;
+    if(!pitch || xp>pitch || rb>pitch-xp) return FALSE;
+    uint64 rel=(uint64)(uint32)y*pitch+xp, bytes=(uint64)(h-1)*pitch+rb;
+    uint64 ptr=(uint32)ri->Memory;
+    if(ptr+rel>0xffffffffu || bytes>0x100000000ULL-ptr-rel) return FALSE;
+    uint32 off=0;
+    if(rc && rchip_mem_offset(rc,ri->Memory,&off)) {
+        if(!rchip_mem_contains(rc,off,rel+bytes)) return FALSE;
+        if(gpu) *gpu=rc->fb_gpu+off+rel;
+        return TRUE;
+    }
+    if(rc && ptr>=(uint32)rc->vram_cpu && ptr-(uint32)rc->vram_cpu<rc->rs.vram_aperture) return FALSE;
+    return gpu==NULL;
+}
+static BOOL draw_rect_guard(struct RChip *rc,const char *slot,const struct RenderInfoChip *ri,
+        int32 x,int32 y,uint32 w,uint32 h,unsigned bpp)
+{
+    if(!rc || rc->rs.chip!=CHIP_CAYMAN || checked_rect(rc,ri,x,y,w,h,bpp,NULL)) return TRUE;
+    ++rc->rect_rejects; ++rc->nodraw;
+    if(rc->rect_rejects<=32)
+        DCHIP("guard: %s rejected bitmap %p pitch %u x %ld y %ld size %lux%lu bpp %u",slot,
+            ri?ri->Memory:NULL,ri?(unsigned)ri->BytesPerRow:0,(long)x,(long)y,(unsigned long)w,(unsigned long)h,bpp);
+    return FALSE;
+}
+static BOOL ni_raster_rect(struct RChip *rc, const struct RenderInfoChip *ri,
+                           WORD x, WORD y,UWORD w,UWORD h,UWORD bpp,uint64 *addr)
+{
+    uint32 off;
+    if(!ri || !ri->Memory || x<0 || y<0 || !w || !h || (bpp!=1 && bpp!=2 && bpp!=4) ||
+       !rchip_mem_offset(rc,ri->Memory,&off)) return FALSE;
+    uint32 rb=(uint32)w*bpp, xp=(uint32)x*bpp, pitch=ri->BytesPerRow;
+    uint64 start=(uint64)off+(uint64)(uint32)y*pitch+xp;
+    uint64 end=start+(uint64)(h-1)*pitch+rb;
+    if((start|rb|pitch)&3u || xp>pitch || rb>pitch-xp || end>rc->mem_size ||
+       !rchip_mem_contains(rc,off,end-off)) return FALSE;
+    *addr=rc->fb_gpu+start;
+    return TRUE;
+}
+static BOOL ni_raster_shape(UWORD w,UWORD h,UWORD bpp,uint32 *pitch,uint32 *ph)
+{
+    if(!bpp || ((uint32)w*bpp&3u)) return FALSE;
+    *pitch=radeon_cayman_packed_pitch((uint32)w*bpp/4);
+    *ph=radeon_cayman_packed_height(h);
+    return *pitch && *ph && (uint64)(*pitch)*(*ph)<=RCHIP_STAGING_BYTES/2;
+}
+static BOOL ni_raster_ready(struct RChip *rc,uint32 bits)
+{
+    return rc && rc->rs.chip==CHIP_CAYMAN && rc->gfx && rc->accel && rc->accel_mutex &&
+        (radeon_cayman_raster_modes(&rc->rs)&(bits|NI_RASTER_STAGED))==(bits|NI_RASTER_STAGED);
+}
+/* Raw 8/16-bit pixels, rather than treating four bytes as one pixel.
+ * Try direct access first. Aliasing views go through private VRAM in
+ * directional bands, including odd widths and unaligned source/dest X.
+ * Do not replay a partially committed non-idempotent operation. */
+static BOOL ni_pixel_raster_run(struct RChip *rc,struct RenderInfoChip *src,struct RenderInfoChip *dst,
+        WORD x,WORD y,WORD dx,WORD dy,UWORD w,UWORD h,UWORD bpp,ULONG color,UBYTE rop3)
+{
+    if((bpp!=1 && bpp!=2) || !(radeon_cayman_pixel_raster_modes(&rc->rs)&(1u<<bpp)) ||
+       !rc->accel || !rc->accel_mutex || rc->dma_fault || rc->ni_gpu_fault || !w || !h) return FALSE;
+    uint64 sg=0,dg=0,limit=rc->fb_gpu+rc->rs.vram_aperture,usable=rc->fb_gpu+rc->mem_size;
+    uint32 raw=bpp==1?(color&255u)*0x01010101u:(color&65535u)*0x10001u;
+    uint64 cg=rc->res_gpu+RCHIP_RES_STAGING,scratch=rc->res_gpu+RES_SCRATCH;
+    volatile uint8 *cpu=rc->vram_cpu+rc->res_off+RCHIP_RES_STAGING;
+    int result=0; BOOL committed=FALSE;
+    rc->IExec->MutexObtain(rc->accel_mutex);
+    if(!checked_rect(rc,dst,dx,dy,w,h,bpp,&dg) || (src && !checked_rect(rc,src,x,y,w,h,bpp,&sg)) || !ring_kick_wait(rc)) goto done;
+    uint64 sl=src?(uint64)(h-1)*src->BytesPerRow+(uint32)w*bpp:0,dl=(uint64)(h-1)*dst->BytesPerRow+(uint32)w*bpp;
+    BOOL alias=src && sg<dg+dl && dg<sg+sl;
+    if(alias && sg==dg && src->BytesPerRow==dst->BytesPerRow && rop3==0xcc) {result=1;goto done;}
+    if(!alias) result=radeon_cayman_pixel_raster(&rc->rs,sg,src?src->BytesPerRow:0,dg,dst->BytesPerRow,
+            w,h,bpp,rop3,cpu,cg,raw,usable);
+    /* The constant texture is private; source/target descriptors already
+     * validated independently. Scratch staging is only useful for copy/ROP
+     * on one allocation. All writes complete before scratch reuse. */
+    if(!result && src && (!alias || src->BytesPerRow==dst->BytesPerRow)) {
+        struct RadeonNIRasterView sv,dv;
+        uint32 sp=src->BytesPerRow,dp=dst->BytesPerRow,pp=((uint32)w*bpp+255u)&~255u;
+        if(!pp || pp/bpp>2048 || !radeon_ni_pixel_view(sg,sp,w,h,bpp,rc->fb_gpu,usable,&sv) ||
+           !radeon_ni_pixel_view(dg,dp,w,h,bpp,rc->fb_gpu,usable,&dv)) goto done;
+        uint32 rows=(SCRATCH_BYTES/pp)&~7u;
+        if(rows>2048) rows=2048;
+        if(!rows) goto done;
+        if(!radeon_cayman_raster_sync(&rc->rs)) {result=-1;goto done;}
+        BOOL back=alias && dg>sg;
+        for(uint32 at=0;at<h;) {
+            uint32 n=h-at<rows?h-at:rows, y0=back?h-at-n:at;
+            int a=radeon_cayman_pixel_raster(&rc->rs,sg+(uint64)y0*sp,sp,scratch,pp,w,n,bpp,0xcc,NULL,0,0,limit);
+            if(a!=1 || !radeon_cayman_raster_sync(&rc->rs)) {result=a<0||!radeon_cayman_render_ok(&rc->rs)?-1:0;break;}
+            a=radeon_cayman_pixel_raster(&rc->rs,scratch,pp,dg+(uint64)y0*dp,dp,w,n,bpp,rop3,NULL,0,0,limit);
+            if(a==1) committed=TRUE;
+            if(a!=1 || !radeon_cayman_raster_sync(&rc->rs)) {result=a<0||!radeon_cayman_render_ok(&rc->rs)?-1:0;break;}
+            at+=n; if(at==h) result=1;
+        }
+    }
+done:
+    if(result<0 || (!result && committed)) {
+        rc->nodraw++;
+        if(!radeon_cayman_render_ok(&rc->rs)) {rc->ni_gpu_fault=TRUE;rc->ni_rm_ready=FALSE;}
+        DCHIP("cayman: packed raster incomplete/uncertain; not replayed");
+        rc->IExec->MutexRelease(rc->accel_mutex); return TRUE;
+    }
+    if(result==1) gfx_arm(rc);
+    rc->IExec->MutexRelease(rc->accel_mutex);
+    if(result==1) {size_note(rc,src?1:0,w,h);accel_note(rc,rop3!=0xcc?5:src?4:3);return TRUE;}
+    return FALSE;
+}
+static BOOL ni_raster_run(struct RChip *rc,struct RenderInfoChip *src,struct RenderInfoChip *dst,
+                          WORD x,WORD y,WORD dx,WORD dy,UWORD w,UWORD h,UWORD bpp,
+                          ULONG color,UBYTE rop3)
+{
+    uint64 sg=0,dg; uint32 pitch,ph,rb=(uint32)w*bpp;
+    BOOL constant=src==NULL;
+    uint32 bits=(1u<<(rop3&15))|(constant?NI_RASTER_CONSTANT:0);
+    if(!ni_raster_ready(rc,bits) || !ni_raster_rect(rc,dst,dx,dy,w,h,bpp,&dg) ||
+       (!constant && !ni_raster_rect(rc,src,x,y,w,h,bpp,&sg))) return FALSE;
+    uint64 sl=src?(uint64)(h-1)*src->BytesPerRow+rb:0, dl=(uint64)(h-1)*dst->BytesPerRow+rb;
+    BOOL overlap=src && sg<dg+dl && dg<sg+sl;
+    /* Preserve fast contiguous DMA transfers; direct rendering is chosen
+     * for the small/strided rectangles that make up Workbench drawing. */
+    if(rop3==0xcc && rb==dst->BytesPerRow && (constant || rb==src->BytesPerRow) && (uint64)rb*h>=1024) return FALSE;
+    uint64 input=rc->res_gpu+RCHIP_RES_STAGING, out=rc->res_gpu+RES_SCRATCH;
+    volatile uint8 *cpu=rc->vram_cpu+rc->res_off+RCHIP_RES_STAGING;
+    rc->IExec->MutexObtain(rc->accel_mutex);
+    BOOL ok=rc->accel && ring_kick_wait(rc);
+    uint32 raw=bpp==4?(uint32)color:bpp==2?((uint32)color&0xffffu)*0x10001u:((uint32)color&255u)*0x01010101u;
+    if(ok && !overlap && radeon_cayman_raster_direct(&rc->rs,sg,constant?0:src->BytesPerRow,
+            dg,dst->BytesPerRow,rb/4,h,rop3,cpu,input,raw,rc->fb_gpu+rc->mem_size)) {
+        gfx_arm(rc);
+        rc->IExec->MutexRelease(rc->accel_mutex);
+        if(constant) size_note(rc,0,w,h); else size_note(rc,1,w,h);
+        accel_note(rc,rop3!=0xcc?5:constant?3:4);
+        return TRUE;
+    }
+    /* Same ordered scratch copy as SI: texture -> scratch -> bitmap.
+     * Only the second draw touches the real destination. Both can share
+     * the same fence. The source/destination geometry is checked first. */
+    if(ok && overlap && rop3==0xcc && radeon_cayman_raster_fast(&rc->rs)) {
+        struct RadeonNIRasterView sv,dv;
+        uint64 limit=rc->fb_gpu+rc->rs.vram_aperture, usable=rc->fb_gpu+rc->mem_size;
+        uint32 pp=radeon_cayman_packed_pitch(rb/4),hh=radeon_cayman_packed_height(h);
+        if(sg==dg && src->BytesPerRow==dst->BytesPerRow) {
+            rc->IExec->MutexRelease(rc->accel_mutex); return TRUE;
+        }
+        if(pp && hh && (uint64)pp*hh<=SCRATCH_BYTES &&
+           radeon_ni_raster_view(sg,src->BytesPerRow,rb/4,h,rc->fb_gpu,usable,&sv) &&
+           radeon_ni_raster_view(dg,dst->BytesPerRow,rb/4,h,rc->fb_gpu,usable,&dv) &&
+           radeon_cayman_raster_direct(&rc->rs,sg,src->BytesPerRow,out,pp,rb/4,h,0xcc,NULL,0,0,limit) &&
+           radeon_cayman_raster_direct(&rc->rs,out,pp,dg,dst->BytesPerRow,rb/4,h,0xcc,NULL,0,0,limit)) {
+            gfx_arm(rc); rc->IExec->MutexRelease(rc->accel_mutex);
+            size_note(rc,1,w,h); accel_note(rc,6); return TRUE;
+        }
+    }
+    /* Plain COPY/FILL already have a byte-exact, much cheaper DMA path.
+     * Never gather/render/scatter them just because the direct view failed. */
+    if(rop3==0xcc || !ni_raster_shape(w,h,bpp,&pitch,&ph)) {
+        rc->IExec->MutexRelease(rc->accel_mutex); return FALSE;
+    }
+    ok=ok && radeon_cayman_raster_sync(&rc->rs);
+    if(ok && constant) {
+        /* One raw dword is sampled as a constant colour for the entire draw. */
+        for(unsigned k=0;k<4;k++) cpu[k]=(uint8)(color>>(8*(bpp-1-k%bpp)));
+    } else if(ok) ok=radeon_cayman_cp_copy_rows(&rc->rs,sg,src->BytesPerRow,input,pitch,rb,h);
+    if(ok && rop3!=0xcc) ok=radeon_cayman_cp_copy_rows(&rc->rs,dg,dst->BytesPerRow,out,pitch,rb,h);
+    if(ok) ok=radeon_cayman_raster_draw(&rc->rs,input,out,pitch/4,ph,rop3,constant);
+    BOOL uncertain=FALSE;
+    if(ok) {
+        ok=radeon_cayman_cp_copy_rows(&rc->rs,out,pitch,dg,dst->BytesPerRow,rb,h);
+        uncertain=!ok && !radeon_cayman_cp_idle(&rc->rs);
+    }
+    rc->IExec->MutexRelease(rc->accel_mutex);
+    if(uncertain) {
+        /* A timeout may have committed some rows; never apply XOR etc.
+         * a second time via the CPU. The CP timeout path halted the ring. */
+        rc->nodraw++;
+        DCHIP("cayman: raster final write incomplete/uncertain; not replayed");
+        return TRUE;
+    }
+    if(ok) {
+        if(constant) size_note(rc,0,w,h); else size_note(rc,1,w,h);
+        accel_note(rc,rop3!=0xcc?5:constant?3:overlap?6:4);
+    }
+    return ok;
+}
+
 static BOOL gfx_fill(struct RChip *rc, struct RenderInfoChip *ri, WORD x, WORD y,
                      UWORD w, UWORD h, ULONG color, UWORD bpp, UBYTE rop3, BOOL small_ok)
 {
+    if(rc->rs.chip==CHIP_CAYMAN) {
+        if(bpp<4 && (((uint32)x*bpp|(uint32)w*bpp|(uint32)ri->Memory)&3u) &&
+           ni_pixel_raster_run(rc,NULL,ri,0,0,x,y,w,h,bpp,color,rop3)) return TRUE;
+        /* Earlier hardware tests measured 30 us for 16x16 versus 17 us on the old path.
+         * CPU/DMA wins short row runs; direct 3D wins tall strided ones.
+         * Do not turn a short fill into a staged or full-state draw. */
+        if(rop3==0xcc && (!radeon_cayman_raster_fast(&rc->rs) ||
+           h<=16 || (uint64)w*bpp*h<=1024 || (uint32)w*bpp==ri->BytesPerRow)) return FALSE;
+        return ni_raster_run(rc,NULL,ri,0,0,x,y,w,h,bpp,color,rop3);
+    }
     uint32 off;
     if (!rc->gfx2d || !rchip_mem_offset(rc, ri->Memory, &off) || x < 0 || y < 0 || bpp == 3)
         return FALSE;
@@ -528,6 +833,13 @@ static BOOL gfx_copy(struct RChip *rc, struct RenderInfoChip *s, struct RenderIn
                      WORD x, WORD y, WORD dx, WORD dy, UWORD w, UWORD h, UWORD bpp,
                      UBYTE rop3, BOOL small_ok)
 {
+    if(rc->rs.chip==CHIP_CAYMAN) {
+        if(bpp<4 && (((uint32)x*bpp|(uint32)dx*bpp|(uint32)w*bpp|(uint32)s->Memory|(uint32)d->Memory)&3u) &&
+           ni_pixel_raster_run(rc,s,d,x,y,dx,dy,w,h,bpp,0,rop3)) return TRUE;
+        if(rop3==0xcc && (!radeon_cayman_raster_fast(&rc->rs) || h<=16 ||
+           (uint64)w*bpp*h<=256 || ((uint32)w*bpp==s->BytesPerRow && (uint32)w*bpp==d->BytesPerRow))) return FALSE;
+        return ni_raster_run(rc,s,d,x,y,dx,dy,w,h,bpp,0,rop3);
+    }
     uint32 soff, doff;
     if (!rc->gfx2d || !rchip_mem_offset(rc, s->Memory, &soff) ||
         !rchip_mem_offset(rc, d->Memory, &doff) ||
@@ -597,6 +909,11 @@ static BOOL dma_fill(struct RChip *rc, struct RenderInfoChip *ri, WORD x, WORD y
         return FALSE;
     uint32 pitch = ri->BytesPerRow, rb = (uint32)w * bpp;
     uint32 start = off + (uint32)y * pitch + (uint32)x * bpp;
+    uint64 addr;
+    if(rc->rs.chip==CHIP_CAYMAN) {
+        if(!ni_raster_rect(rc,ri,x,y,w,h,bpp,&addr)) return FALSE;
+        start=(uint32)(addr-rc->fb_gpu);
+    }
     if (bpp == 3 || ((start | rb | pitch) & 3) || rb * h < ACCEL_MIN_BYTES)
         return FALSE;
     uint32 pat = bpp == 4 ? (uint32)color
@@ -605,7 +922,7 @@ static BOOL dma_fill(struct RChip *rc, struct RenderInfoChip *ri, WORD x, WORD y
     BOOL ok;
     if (rc->accel_mutex) rc->IExec->MutexObtain(rc->accel_mutex);
     gfx_idle(rc);
-    ok = rc->accel && fill_rect(rc, rc->fb_gpu + start, pitch, rb, h, pat) &&
+    ok = rc->accel && !rc->ni_gpu_fault && !rc->dma_fault && fill_rect(rc, rc->fb_gpu + start, pitch, rb, h, pat) &&
          ring_kick_wait(rc);
     if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
     if (ok) accel_note(rc, 0);
@@ -623,19 +940,29 @@ static BOOL dma_copy(struct RChip *rc, struct RenderInfoChip *s, struct RenderIn
     uint32 sp = s->BytesPerRow, dp = d->BytesPerRow, rb = (uint32)w * bpp;
     uint32 sa = soff + (uint32)y * sp + (uint32)x * bpp;
     uint32 da = doff + (uint32)dy * dp + (uint32)dx * bpp;
+    uint64 saddr,daddr;
+    if(rc->rs.chip==CHIP_CAYMAN) {
+        if(!ni_raster_rect(rc,s,x,y,w,h,bpp,&saddr) || !ni_raster_rect(rc,d,dx,dy,w,h,bpp,&daddr)) return FALSE;
+        sa=(uint32)(saddr-rc->fb_gpu); da=(uint32)(daddr-rc->fb_gpu);
+    }
     if (bpp == 3 || ((sa | da | rb | sp | dp) & 3) || rb * h < ACCEL_MIN_BYTES / 4)
         return FALSE;
 
     BOOL same = s->Memory == d->Memory;
     BOOL overlap = same && x < dx + w && dx < x + w && y < dy + h && dy < y + h;
+    if(rc->rs.chip==CHIP_CAYMAN) {
+        uint64 sl=(uint64)(h-1)*sp+rb, dl=(uint64)(h-1)*dp+rb;
+        overlap=(uint64)sa<(uint64)da+dl && (uint64)da<(uint64)sa+sl;
+        if(sa==da && sp==dp) return TRUE;
+    }
     BOOL ok;
     if (rc->accel_mutex) rc->IExec->MutexObtain(rc->accel_mutex);
     gfx_idle(rc);
-    if (!rc->accel)
+    if (!rc->accel || rc->ni_gpu_fault || rc->dma_fault)
         ok = FALSE;
     else if (overlap)
         ok = sp == dp && rb <= SCRATCH_BYTES &&
-             copy_overlapping(rc, rc->fb_gpu + da, rc->fb_gpu + sa, sp, rb, h, dy > y);
+             copy_overlapping(rc, rc->fb_gpu + da, rc->fb_gpu + sa, sp, rb, h, rc->rs.chip==CHIP_CAYMAN?da>sa:dy>y);
     else
         ok = copy_rect(rc, rc->fb_gpu + da, dp, rc->fb_gpu + sa, sp, rb, h, FALSE) &&
              ring_kick_wait(rc);
@@ -681,7 +1008,7 @@ static void note_format(int slot, const char *what, RGBFTYPE f)
 #define OTHER_FORMAT(f, fb, mark, self, k, w, h, call)                          \
     do {                                                                        \
         if (!fmt_rgb(f)) {                                                      \
-            rchip_accel_sync(g_rchip);                                          \
+            if (!rchip_accel_sync_checked(g_rchip)) return;                      \
             if (bi && fb_usable((APTR)bi->fb, mark, (APTR)self))                \
                 { FB_NOTE(k, w, h); call; }                                     \
             return;                                                             \
@@ -696,11 +1023,12 @@ static void rchip_FillRect_impl(struct BoardInfo *bi, struct RenderInfoChip *ri,
                  bi->FillRectFB(bi, ri, x, y, w, h, color, mask, format));
     struct RChip *rc = g_rchip;
     UWORD bpp = rchip_format_bpp(format);
+    if(!w || !h || !draw_rect_guard(rc,"FillRect",ri,x,y,w,h,bpp)) return;
     if (rc && ri && ri->Memory && w && h && (bpp != 1 || mask == 0xff) &&
         (gfx_fill(rc, ri, x, y, w, h, color, bpp, 0xCC, TRUE) ||
          dma_fill(rc, ri, x, y, w, h, color, bpp)))
         return;
-    rchip_accel_sync(rc);
+    if(!rchip_accel_sync_checked(rc)) { if(rc) rc->nodraw++; return; }
     if (bi && fb_usable((APTR)bi->FillRectFB, mark_FillRectFB, (APTR)rchip_FillRect))
         { FB_NOTE(0, w, h); bi->FillRectFB(bi, ri, x, y, w, h, color, mask, format); }
     else
@@ -711,6 +1039,7 @@ static void rchip_FillRect(struct BoardInfo *bi, struct RenderInfoChip *ri,
                            WORD x, WORD y, UWORD w, UWORD h,
                            ULONG color, UBYTE mask, RGBFTYPE format)
 {
+    if (g_rchip && g_rchip->resetting) return;
     uint64 t0 = radeon_ticks();
     note_format(0, "FillRect", format);
     rchip_FillRect_impl(bi, ri, x, y, w, h, color, mask, format);
@@ -727,11 +1056,13 @@ static void rchip_BlitRect_impl(struct BoardInfo *bi, struct RenderInfoChip *ri,
                      bi->BlitRectFB(bi, ri, x, y, dx, dy, w, h, mask));
     struct RChip *rc = g_rchip;
     UWORD bpp = ri ? rchip_format_bpp(ri->RGBFormat) : 0;
+    if(!w || !h || !draw_rect_guard(rc,"BlitRect source",ri,x,y,w,h,bpp) ||
+       !draw_rect_guard(rc,"BlitRect dest",ri,dx,dy,w,h,bpp)) return;
     if (rc && ri && ri->Memory && w && h && (bpp != 1 || mask == 0xff) &&
         (gfx_copy(rc, ri, ri, x, y, dx, dy, w, h, bpp, 0xCC, TRUE) ||
          dma_copy(rc, ri, ri, x, y, dx, dy, w, h, bpp)))
         return;
-    rchip_accel_sync(rc);
+    if(!rchip_accel_sync_checked(rc)) { if(rc) rc->nodraw++; return; }
     if (bi && fb_usable((APTR)bi->BlitRectFB, mark_BlitRectFB, (APTR)rchip_BlitRect))
         { FB_NOTE(1, w, h); bi->BlitRectFB(bi, ri, x, y, dx, dy, w, h, mask); }
     else if (ri)
@@ -742,6 +1073,7 @@ static void rchip_BlitRect(struct BoardInfo *bi, struct RenderInfoChip *ri,
                            WORD x, WORD y, WORD dx, WORD dy,
                            UWORD w, UWORD h, UBYTE mask)
 {
+    if (g_rchip && g_rchip->resetting) return;
     uint64 t0 = radeon_ticks();
     if (ri) note_format(1, "BlitRect", ri->RGBFormat);
     rchip_BlitRect_impl(bi, ri, x, y, dx, dy, w, h, mask);
@@ -819,7 +1151,10 @@ static void rchip_BlitRectNMC_impl(struct BoardInfo *bi, struct RenderInfoChip *
     struct RChip *rc = g_rchip;
     UBYTE rop = (opcode > 0x0F) ? (UBYTE)(opcode >> 4) : opcode;
     UWORD bpp = rchip_format_bpp(format);
-
+    if(!w || !h || rop==0xA) return;
+    BOOL uses_src=((rop>>2)&3)!=(rop&3);
+    if(!draw_rect_guard(rc,"BlitNMC dest",dst,dx,dy,w,h,bpp) ||
+       (uses_src && !draw_rect_guard(rc,"BlitNMC source",src,x,y,w,h,bpp))) return;
     if (rc && src && dst && src->Memory && dst->Memory && w && h) {
         UBYTE rop3 = (UBYTE)((rop & 0xF) | ((rop & 0xF) << 4));
         /* does the result depend on S? (bit 3 = bit 1 and bit 2 = bit 0: no) */
@@ -840,7 +1175,7 @@ static void rchip_BlitRectNMC_impl(struct BoardInfo *bi, struct RenderInfoChip *
         if (rop == 0xA)                 /* D: nothing to do */
             return;
     }
-    rchip_accel_sync(rc);
+    if(!rchip_accel_sync_checked(rc)) { if(rc) rc->nodraw++; return; }
     if (bi && fb_usable((APTR)bi->BlitRectNoMaskCompleteFB, mark_BlitRectNMCFB,
                         (APTR)rchip_BlitRectNMC))
         { FB_NOTE(2, w, h); bi->BlitRectNoMaskCompleteFB(bi, src, dst, x, y, dx, dy, w, h, opcode, format); }
@@ -853,6 +1188,7 @@ static void rchip_BlitRectNMC(struct BoardInfo *bi, struct RenderInfoChip *src,
                               WORD dx, WORD dy, UWORD w, UWORD h,
                               UBYTE opcode, RGBFTYPE format)
 {
+    if (g_rchip && g_rchip->resetting) return;
     uint64 t0 = radeon_ticks();
     note_format(2, "BlitRectNoMaskComplete", format);
     rchip_BlitRectNMC_impl(bi, src, dst, x, y, dx, dy, w, h, opcode, format);
@@ -957,6 +1293,167 @@ static ULONG color_mask(RGBFTYPE f)
     }
 }
 
+/* Expand the 1-bit template/pattern into raw source and optional AND mask.
+ * Only the bit source is read by the CPU; all destination raster operations
+ * and the final write execute on Cayman. Uses the SI draw-mode semantics. */
+static BOOL ni_pixel_mono_slot(struct RChip *rc,struct RenderInfoChip *ri,WORD x,WORD y,
+        UWORD w,UWORD h,UBYTE mask,RGBFTYPE fmt,const UBYTE *bits,int32 stride,uint32 xoff,uint32 yoff,
+        BOOL pattern,uint32 ym,UBYTE dm,ULONG fg,ULONG bg)
+{
+    unsigned bpp=rchip_format_bpp(fmt);
+    if((bpp!=1 && bpp!=2) || !bits || (bpp==1 && mask!=0xff) ||
+       !(radeon_cayman_pixel_raster_modes(&rc->rs)&(1u<<bpp)) || !rc->accel_mutex || !rc->accel ||
+       rc->dma_fault || rc->ni_gpu_fault || !w || !h ||
+       (!pattern && (uint32)(stride<0?-stride:stride)<(xoff+w+7)/8)) return FALSE;
+    BOOL comp=(dm&DM_COMPLEMENT)!=0,jam2=(dm&DM_JAM2)!=0;
+    if(comp) {fg=color_mask(fmt);jam2=pattern&&jam2;bg=jam2?fg:0;}
+    BOOL and_pass=!jam2&&!comp;
+    uint32 pitch=((uint32)w*bpp+255u)&~255u,ph=(h+7u)&~7u;
+    uint64 plane=(uint64)pitch*ph;
+    if(!pitch || pitch/bpp>2048 || ph>2048 || plane*(and_pass?2u:1u)>RCHIP_STAGING_BYTES-NI_RASTER_CONST_BYTES) return FALSE;
+    uint64 dg=0,limit=rc->fb_gpu+rc->rs.vram_aperture;
+    rc->IExec->MutexObtain(rc->accel_mutex);
+    if(!checked_rect(rc,ri,x,y,w,h,bpp,&dg) || !rchip_accel_idle_checked_locked(rc)) {rc->IExec->MutexRelease(rc->accel_mutex);return FALSE;}
+    uint64 input=rc->res_gpu+RCHIP_RES_STAGING+NI_RASTER_CONST_BYTES,mg=input+plane;
+    volatile uint8 *cpu=rc->vram_cpu+rc->res_off+RCHIP_RES_STAGING+NI_RASTER_CONST_BYTES;
+    volatile uint8 *m=cpu+plane;
+    unsigned pixels=4/bpp,shift=8*bpp,pm=bpp==1?255u:65535u;
+    for(unsigned yy=0;yy<h;yy++) {
+        const UBYTE *row=bits+(int32)(pattern?((yy+yoff)&ym):yy)*stride;
+        for(unsigned xx=0;xx<w;xx+=pixels) {
+            uint32 penword=0,maskword=0;
+            for(unsigned q=0;q<pixels && xx+q<w;q++) {
+                unsigned sx=pattern?((xx+q+xoff)&15u):xx+q+xoff;
+                BOOL set=(row[sx>>3]&(0x80u>>(sx&7)))!=0;
+                if(dm&DM_INVERSVID) set=!set;
+                unsigned sh=32u-shift*(q+1);
+                penword|=((set?fg:jam2?bg:0)&pm)<<sh;
+                if(and_pass && !set) maskword|=pm<<sh;
+            }
+            unsigned i=yy*pitch+xx*bpp;
+            radeon_ni_store_be((volatile uint32 *)(cpu+i),penword);
+            if(and_pass) radeon_ni_store_be((volatile uint32 *)(m+i),maskword);
+        }
+    }
+    int a=1,b=0;
+    if(and_pass) a=radeon_cayman_pixel_raster(&rc->rs,mg,pitch,dg,ri->BytesPerRow,w,h,bpp,0x88,NULL,0,0,limit);
+    if(a==1) b=radeon_cayman_pixel_raster(&rc->rs,input,pitch,dg,ri->BytesPerRow,w,h,bpp,comp?0x66:jam2?0xcc:0xee,NULL,0,0,limit);
+    BOOL committed=(and_pass&&a!=0)||b!=0;
+    if(committed) {
+        BOOL synced=radeon_cayman_raster_sync(&rc->rs);
+        if(a!=1 || b!=1 || !synced) {rc->nodraw++; if(!synced) {rc->ni_gpu_fault=TRUE;rc->ni_rm_ready=FALSE;} DCHIP("cayman: packed mono incomplete; not replayed");}
+        else accel_note(rc,pattern?8:7);
+    }
+    rc->IExec->MutexRelease(rc->accel_mutex);
+    return committed;
+}
+static BOOL ni_mono_slot(struct RChip *rc,struct RenderInfoChip *ri,
+                          WORD x,WORD y,UWORD w,UWORD h,UBYTE mask,RGBFTYPE fmt,
+                          const UBYTE *bits,int32 stride,uint32 xoff,uint32 yoff,
+                          BOOL pattern,uint32 ym,UBYTE dm,ULONG fg,ULONG bg)
+{
+    UWORD bpp=rchip_format_bpp(fmt);
+    uint32 pitch,ph,rb=(uint32)w*bpp; uint64 dg;
+    BOOL comp=(dm&DM_COMPLEMENT)!=0,jam2=(dm&DM_JAM2)!=0;
+    if(bpp<4 && (((uint32)x*bpp|(uint32)w*bpp|(uint32)(ri?ri->Memory:NULL))&3u) &&
+       ni_pixel_mono_slot(rc,ri,x,y,w,h,mask,fmt,bits,stride,xoff,yoff,pattern,ym,dm,fg,bg)) return TRUE;
+    if(!bits || (bpp==1 && mask!=0xff) || !ni_raster_ready(rc,NI_RASTER_MONO|0xffffu) ||
+       !ni_raster_rect(rc,ri,x,y,w,h,bpp,&dg) || !ni_raster_shape(w,h,bpp,&pitch,&ph)) return FALSE;
+    if(!pattern && ((uint32)(stride<0?-stride:stride)<(xoff+w+7)/8)) return FALSE;
+    if(comp) { fg=color_mask(fmt); jam2=pattern && jam2; bg=jam2?fg:0; }
+    BOOL and_pass=!jam2 && !comp;
+    uint64 input=rc->res_gpu+RCHIP_RES_STAGING, mg=input+RCHIP_STAGING_BYTES/2, out=rc->res_gpu+RES_SCRATCH;
+    volatile uint8 *cpu=rc->vram_cpu+rc->res_off+RCHIP_RES_STAGING;
+    volatile uint8 *m=cpu+RCHIP_STAGING_BYTES/2;
+    rc->IExec->MutexObtain(rc->accel_mutex);
+    BOOL ok=rc->accel && ring_kick_wait(rc);
+    struct RadeonNIRasterView dv;
+    uint64 limit=rc->fb_gpu+rc->rs.vram_aperture;
+    uint32 plane=pitch*ph,size=plane*(and_pass?2u:1u);
+    BOOL fast=ok && radeon_cayman_raster_fast(&rc->rs) && !(ri->BytesPerRow&255u) && size<=RCHIP_STAGING_BYTES-NI_RASTER_CONST_BYTES &&
+        radeon_ni_raster_view(dg,ri->BytesPerRow,rb/4,h,rc->fb_gpu,rc->fb_gpu+rc->mem_size,&dv);
+    if(fast) {
+        /* Same ring allocator principle as SI: reserve the first 32 KB
+         * for batched constant textures, append disjoint mono uploads,
+         * synchronize only on wrap or a real consumer of the bitmap. */
+        uint32 at=rc->staging_pos<NI_RASTER_CONST_BYTES?NI_RASTER_CONST_BYTES:rc->staging_pos;
+        if(at>RCHIP_STAGING_BYTES-size) {
+            ok=radeon_cayman_raster_sync(&rc->rs); at=NI_RASTER_CONST_BYTES;
+        }
+        rc->staging_pos=at+size;
+        input+=at; mg=input+plane; cpu+=at; m=cpu+plane;
+    } else ok=ok && radeon_cayman_raster_sync(&rc->rs);
+    if(ok) {
+        if(!fast) {
+            /* Preserve the tested staged byte path if the optional fast
+             * test did not verify aligned native PPC dword writes. */
+            for(unsigned yy=0;yy<h;yy++) {
+                uint32 sy=pattern?((yy+yoff)&ym):yy;
+                const UBYTE *row=bits+(int32)sy*stride;
+                for(unsigned xx=0;xx<w;xx++) {
+                    uint32 sx=pattern?((xx+xoff)&15u):xx+xoff;
+                    BOOL set=(row[sx>>3]&(0x80u>>(sx&7)))!=0;
+                    if(dm&DM_INVERSVID) set=!set;
+                    uint32 i=yy*pitch+xx*bpp;
+                    radeon_ni_mono_pixel(cpu+i,and_pass?m+i:NULL,bpp,set,jam2,comp,fg,bg);
+                }
+            }
+        } else {
+        /* Pack 4 storage bytes per PPC store rather than writing each
+         * byte to uncached PCI VRAM. Read only the original mono bits. */
+        unsigned pixels=4u/bpp, shift=8u*bpp;
+        uint32 pm=bpp==4?0xffffffffu:(1u<<shift)-1u;
+        for(unsigned yy=0;yy<h;yy++) {
+            uint32 sy=pattern?((yy+yoff)&ym):yy;
+            const UBYTE *row=bits+(int32)sy*stride;
+            for(unsigned xx=0;xx<w;xx+=pixels) {
+                uint32 penword=0,maskword=0;
+                for(unsigned q=0;q<pixels;q++) {
+                    uint32 sx=pattern?((xx+q+xoff)&15u):xx+q+xoff;
+                    BOOL set=(row[sx>>3]&(0x80u>>(sx&7)))!=0;
+                    if(dm&DM_INVERSVID) set=!set;
+                    uint32 sh=32u-shift*(q+1);
+                    penword|=((set?fg:jam2?bg:0)&pm)<<sh;
+                    if(and_pass && !set) maskword|=pm<<sh;
+                }
+                uint32 i=yy*pitch+xx*bpp;
+                radeon_ni_store_be((volatile uint32 *)(cpu+i),penword);
+                if(and_pass) radeon_ni_store_be((volatile uint32 *)(m+i),maskword);
+            }
+        }
+        }
+        if(fast) {
+            BOOL first=FALSE,draw=FALSE;
+            if(and_pass) first=radeon_cayman_raster_direct(&rc->rs,mg,pitch,dg,ri->BytesPerRow,rb/4,h,0x88,NULL,0,0,limit);
+            if(!and_pass || first) draw=radeon_cayman_raster_direct(&rc->rs,input,pitch,dg,ri->BytesPerRow,rb/4,h,
+                                                   comp?0x66:jam2?0xcc:0xee,NULL,0,0,limit);
+            if(first || draw) {
+                if(!draw) { (void)radeon_cayman_raster_sync(&rc->rs); rc->nodraw++; rc->ni_rm_ready=FALSE;
+                    DCHIP("cayman: direct mono incomplete; not replayed"); }
+                else { gfx_arm(rc); accel_note(rc,pattern?8:7); }
+                rc->IExec->MutexRelease(rc->accel_mutex); return TRUE;
+            }
+            ok=radeon_cayman_raster_sync(&rc->rs);
+        }
+        if(ok && (and_pass || comp)) ok=radeon_cayman_cp_copy_rows(&rc->rs,dg,ri->BytesPerRow,out,pitch,rb,h);
+        if(ok && and_pass) ok=radeon_cayman_raster_draw(&rc->rs,mg,out,pitch/4,ph,0x88,FALSE);
+        if(ok) ok=radeon_cayman_raster_draw(&rc->rs,input,out,pitch/4,ph,comp?0x66:jam2?0xcc:0xee,FALSE);
+    }
+    BOOL uncertain=FALSE;
+    if(ok) {
+        ok=radeon_cayman_cp_copy_rows(&rc->rs,out,pitch,dg,ri->BytesPerRow,rb,h);
+        uncertain=!ok && !radeon_cayman_cp_idle(&rc->rs);
+    }
+    rc->IExec->MutexRelease(rc->accel_mutex);
+    if(uncertain) {
+        rc->nodraw++;
+        DCHIP("cayman: mono final write incomplete/uncertain; not replayed");
+        return TRUE;
+    }
+    if(ok) accel_note(rc,pattern?8:7);
+    return ok;
+}
+
 /* Draw modes as Picasso96 defines them for its chip drivers (CirrusGD5434.chip):
  * JAM1 / JAM2 with the pens; INVERSVID inverts the bits first; COMPLEMENT
  * XORs the colour bits -- for templates always where a bit is set (JAM1),
@@ -993,6 +1490,13 @@ static void rchip_InvertRect_impl(struct BoardInfo *bi, struct RenderInfoChip *r
     struct RChip *rc = g_rchip;
     uint32 off;
     UWORD bpp;
+    if(rc && rc->rs.chip==CHIP_CAYMAN) {
+        UWORD nbpp=rchip_format_bpp(format);
+        if(!w || !h || !draw_rect_guard(rc,"InvertRect",ri,x,y,w,h,nbpp)) return;
+        if((nbpp!=1 || mask==0xff) &&
+            (ni_raster_run(rc,NULL,ri,0,0,x,y,w,h,nbpp,color_mask(format),0x66) ||
+             ni_pixel_raster_run(rc,NULL,ri,0,0,x,y,w,h,nbpp,color_mask(format),0x66))) return;
+    }
     if (gfx_target(rc, ri, x, y, w, h, mask, format, &off, &bpp)) {
         BOOL ok;
         if (rc->accel_mutex) rc->IExec->MutexObtain(rc->accel_mutex);
@@ -1007,7 +1511,7 @@ static void rchip_InvertRect_impl(struct BoardInfo *bi, struct RenderInfoChip *r
         if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
         if (ok) { accel_note(rc, 5); return; }
     }
-    rchip_accel_sync(rc);
+    if(!rchip_accel_sync_checked(rc)) { if(rc) rc->nodraw++; return; }
     if (bi && fb_usable((APTR)bi->InvertRectFB, mark_InvertRectFB, (APTR)rchip_InvertRect))
         { FB_NOTE(3, w, h); bi->InvertRectFB(bi, ri, x, y, w, h, mask, format); }
     else
@@ -1017,6 +1521,7 @@ static void rchip_InvertRect_impl(struct BoardInfo *bi, struct RenderInfoChip *r
 static void rchip_InvertRect(struct BoardInfo *bi, struct RenderInfoChip *ri,
                              WORD x, WORD y, UWORD w, UWORD h, UBYTE mask, RGBFTYPE format)
 {
+    if (g_rchip && g_rchip->resetting) return;
     uint64 t0 = radeon_ticks();
     note_format(3, "InvertRect", format);
     rchip_InvertRect_impl(bi, ri, x, y, w, h, mask, format);
@@ -1033,6 +1538,12 @@ static void rchip_BlitTemplate_impl(struct BoardInfo *bi, struct RenderInfoChip 
     struct RChip *rc = g_rchip;
     uint32 off;
     UWORD bpp;
+    if(!w || !h || !draw_rect_guard(rc,"BlitTemplate",ri,x,y,w,h,rchip_format_bpp(format))) return;
+    if(rc && rc->rs.chip==CHIP_CAYMAN && (!t || !t->Memory || (uint32)(t->BytesPerRow<0?-(int32)t->BytesPerRow:t->BytesPerRow)<((uint32)t->XOffset+w+7)/8)) {
+        rc->rect_rejects++; rc->nodraw++; if(rc->rect_rejects<=32) DCHIP("guard: invalid template source/stride"); return;
+    }
+    if(rc && t && rc->rs.chip==CHIP_CAYMAN && ni_mono_slot(rc,ri,x,y,w,h,mask,format,
+        (const UBYTE *)t->Memory,t->BytesPerRow,t->XOffset,0,FALSE,0,t->DrawMode,t->FgPen,t->BgPen)) return;
     if (t && t->Memory && gfx_target(rc, ri, x, y, w, h, mask, format, &off, &bpp)) {
         BOOL ok = FALSE;
         uint32 bytes = ((uint32)t->XOffset + w + 7) >> 3;
@@ -1048,7 +1559,7 @@ static void rchip_BlitTemplate_impl(struct BoardInfo *bi, struct RenderInfoChip 
         if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
         if (ok) return;
     }
-    rchip_accel_sync(rc);
+    if(!rchip_accel_sync_checked(rc)) { if(rc) rc->nodraw++; return; }
     if (bi && fb_usable((APTR)bi->BlitTemplateFB, mark_BlitTemplateFB, (APTR)rchip_BlitTemplate))
         { FB_NOTE(4, w, h); bi->BlitTemplateFB(bi, ri, t, x, y, w, h, mask, format); }
     else
@@ -1059,6 +1570,7 @@ static void rchip_BlitTemplate(struct BoardInfo *bi, struct RenderInfoChip *ri,
                                struct ChipTemplate *t, WORD x, WORD y, UWORD w, UWORD h,
                                UBYTE mask, RGBFTYPE format)
 {
+    if (g_rchip && g_rchip->resetting) return;
     uint64 t0 = radeon_ticks();
     note_format(4, "BlitTemplate", format);
     rchip_BlitTemplate_impl(bi, ri, t, x, y, w, h, mask, format);
@@ -1075,6 +1587,10 @@ static void rchip_BlitPattern_impl(struct BoardInfo *bi, struct RenderInfoChip *
     struct RChip *rc = g_rchip;
     uint32 off;
     UWORD bpp;
+    if(!w || !h || !draw_rect_guard(rc,"BlitPattern",ri,x,y,w,h,rchip_format_bpp(format))) return;
+    if(rc && rc->rs.chip==CHIP_CAYMAN && (!p || !p->Memory || p->Size>8)) {rc->rect_rejects++;rc->nodraw++;return;}
+    if(rc && p && p->Size<=8 && rc->rs.chip==CHIP_CAYMAN && ni_mono_slot(rc,ri,x,y,w,h,mask,format,
+        (const UBYTE *)p->Memory,2,p->XOffset,p->YOffset,TRUE,(1u<<p->Size)-1,p->DrawMode,p->FgPen,p->BgPen)) return;
     if (p && p->Memory && p->Size <= 8 && gfx_target(rc, ri, x, y, w, h, mask, format, &off, &bpp)) {
         BOOL ok = FALSE;
         uint32 rows = 1u << p->Size;
@@ -1090,7 +1606,7 @@ static void rchip_BlitPattern_impl(struct BoardInfo *bi, struct RenderInfoChip *
         if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
         if (ok) return;
     }
-    rchip_accel_sync(rc);
+    if(!rchip_accel_sync_checked(rc)) { if(rc) rc->nodraw++; return; }
     if (bi && fb_usable((APTR)bi->BlitPatternFB, mark_BlitPatternFB, (APTR)rchip_BlitPattern))
         { FB_NOTE(5, w, h); bi->BlitPatternFB(bi, ri, p, x, y, w, h, mask, format); }
     else
@@ -1101,6 +1617,7 @@ static void rchip_BlitPattern(struct BoardInfo *bi, struct RenderInfoChip *ri,
                               struct ChipPattern *p, WORD x, WORD y, UWORD w, UWORD h,
                               UBYTE mask, RGBFTYPE format)
 {
+    if (g_rchip && g_rchip->resetting) return;
     uint64 t0 = radeon_ticks();
     note_format(5, "BlitPattern", format);
     rchip_BlitPattern_impl(bi, ri, p, x, y, w, h, mask, format);
@@ -1146,6 +1663,22 @@ void rchip_accel_stats(struct RChip *rc, BOOL force)
           (unsigned long)rc->accel_count[4], (unsigned long)rc->accel_count[5],
           (unsigned long)rc->accel_count[6], (unsigned long)rc->accel_count[7],
           (unsigned long)rc->accel_count[8], (unsigned long)rc->accel_count[9]);
+    if(rc->rs.chip==CHIP_CAYMAN) {
+        DCHIP("stats: Cayman IRQ server %u delivery %u calls %lu VBlank %lu Cause %lu overflow %lu badptr %lu",
+              (unsigned)rc->irq_server,(unsigned)rc->irq,(unsigned long)rc->irq_calls,
+              (unsigned long)rc->irq_vblanks,(unsigned long)rc->irq_causes,
+              (unsigned long)rc->irq_overflows,(unsigned long)rc->irq_badptr);
+        uint32 draws,batches,strips;
+        radeon_cayman_raster_stats(&rc->rs,&draws,&batches,&strips);
+        DCHIP("stats: NI direct raster draws %lu, shared-fence batches %lu, direct-input composite strips %lu",
+              (unsigned long)draws,(unsigned long)batches,(unsigned long)strips);
+        radeon_cayman_visible_stats(&rc->rs,&draws,&strips);
+        DCHIP("stats: NI direct visible composites %lu, full native state loads %lu",(unsigned long)draws,(unsigned long)strips);
+        radeon_cayman_mask_stats(&rc->rs,&draws,&batches,&strips);
+        DCHIP("stats: NI fused mask staged %lu direct %lu verified modes %06lx",(unsigned long)draws,(unsigned long)batches,(unsigned long)strips);
+        radeon_cayman_pixel_stats(&rc->rs,&draws,&batches,&strips);
+        DCHIP("stats: NI packed raster draws %lu composite draws %lu raw modes %lx rejected rectangles %lu",(unsigned long)draws,(unsigned long)batches,(unsigned long)strips,(unsigned long)rc->rect_rejects);
+    }
     if (rc->comp_hw + rc->comp_sw)
         DCHIP("stats: composite: %lu on the 3D engine (avg %lu px; %lu with alpha mask / solid "
               "colour / colour modulation / DestAlpha, %lu vertex arrays), %lu left to graphics.library",
@@ -1216,7 +1749,7 @@ void rchip_accel_stats(struct RChip *rc, BOOL force)
             }
         }
     }
-    DCHIP("stats: not drawn %lu, CPU drawing in radeon.chip %lu",
+    DCHIP("stats: not drawn %lu, CPU drawing in " RCHIP_LIB_NAME " %lu",
           (unsigned long)rc->nodraw, (unsigned long)rc->cpu_calls);
 }
 
@@ -1371,6 +1904,8 @@ static void comp_note_kind(struct RChip *rc, ULONG op, BOOL solid, struct BitMap
 
 #define CT_SRCALPHAX   (CT_BASE + 14)
 #define CT_SRCALPHAY   (CT_BASE + 15)
+#define CT_DESTALPHAX  (CT_BASE + 16)
+#define CT_DESTALPHAY  (CT_BASE + 17)
 #define CT_COLOR0      (CT_BASE + 40)
 #define CT_COLOR1      (CT_BASE + 41)
 #define CT_COLOR0_R    (CT_BASE + 44)       /* +1 G, +2 B, +3 A; Color1 from +48 */
@@ -1710,6 +2245,560 @@ static ULONG comp_vertices(struct RChip *rc, ULONG op, const struct TagItem *tag
  * parameter-block shader (nearest), the plain case through the 16-SGPR
  * shaders (nearest / bilinear).  Bitmaps in main memory over the GART; a
  * mask in main memory is copied into the staging area by the CPU. */
+/* Cayman only: stage the output in reserved VRAM. A rejected or timed-out
+ * CP draw never touches the application's destination until its tile
+ * commits. Do not replay a non-idempotent blend in software if any
+ * tile has already been committed (including a failed partial commit). */
+/* Use the existing SI CompositeTags ABI (tri_get, STW0 and index arrays).
+ * Unlike the GCN edge-test shader, the native VLIW4 triangle primitive
+ * supplies coverage itself, including the shared diagonal of SDL quads.
+ * Preflight the complete call before queuing any destination writes. */
+static ULONG cayman_comp_vertices(struct RChip *rc,ULONG op,ULONG flags,BOOL keep,
+                                   BOOL solid,struct BitMapExtra *src,struct BitMapExtra *dst,
+                                   BOOL has_mask,struct BitMapExtra *dmask,const struct TagItem *tags)
+{
+    const float *va=(const float *)tag_val(tags,CT_VERTEXARRAY,0);
+    const UWORD *ia=(const UWORD *)tag_val(tags,CT_INDEXARRAY,0);
+    ULONG nt=tag_val(tags,CT_NUMTRIS,0),vf=tag_val(tags,CT_VERTEXFMT,0);
+    struct RadeonNIVertexDraw p={0};
+    uint32 so,doff; float v[12]; BOOL submitted=FALSE;
+    if(!va || vf!=COMPVF_STW0 || nt>65536 || tag_find(tags,CT_SCALEX) || tag_find(tags,CT_SCALEY) ||
+       tag_find(tags,CT_OFFSETX) || tag_find(tags,CT_OFFSETY))
+        return comp_fallback(rc,"Cayman: vertex layout/perspective or transform tags");
+    if(!nt) return COMPERR_Success;
+    ULONG alpha=tag_val(tags,CT_SRCALPHA,0x10000);
+    if(!keep) return comp_fallback(rc,"Cayman: vertex destination alpha requires per-triangle destination preparation");
+    if(solid || (has_mask && !(flags&CF_SRCALPHAOVR)) || dmask || tag_val(tags,CT_DESTMASK,0))
+        return comp_fallback(rc,"Cayman: vertex solid or mask");
+    if(op>12 || (flags&~(CF_SRCALPHAOVR|CF_IGNOREDESTA|CF_FILTER|COMPFLAG_HardwareOnly)))
+        return comp_fallback(rc,"Cayman: vertex operator or flags");
+    if(alpha>0x10000 || tag_val(tags,CT_DESTALPHA,0x10000)!=0x10000)
+        return comp_fallback(rc,"Cayman: vertex alpha value");
+    if(!src || src==dst || src->RenderInfo.RGBFormat!=RGBFB_A8R8G8B8 || dst->RenderInfo.RGBFormat!=RGBFB_A8R8G8B8 ||
+       !rchip_mem_offset(rc,src->RenderInfo.Memory,&so) || !rchip_mem_offset(rc,dst->RenderInfo.Memory,&doff))
+        return comp_fallback(rc,"Cayman: vertex surfaces require separate ARGB VRAM bitmaps");
+    p.sw=src->Width; p.sh=src->Height; p.dw=dst->Width; p.dh=dst->Height;
+    p.sp=src->RenderInfo.BytesPerRow; p.dp=dst->RenderInfo.BytesPerRow;
+    p.src=rc->fb_gpu+so; p.dst=rc->fb_gpu+doff;
+    if(!p.sw || !p.sh || !p.dw || !p.dh || p.sw>2048 || p.sh>2048 || p.dw>2048 || p.dh>2048 ||
+       p.sp<p.sw*4 || p.dp<p.dw*4 || p.sp>8192 || p.dp>8192 || ((p.sp|p.dp|p.src|p.dst)&255u) ||
+       (uint64)p.sp*((p.sh+7u)&~7u)>rc->mem_size-so || (uint64)p.dp*((p.dh+7u)&~7u)>rc->mem_size-doff ||
+       !rchip_mem_contains(rc,so,(uint64)p.sp*((p.sh+7u)&~7u)) ||
+       !rchip_mem_contains(rc,doff,(uint64)p.dp*((p.dh+7u)&~7u)))
+        return comp_fallback(rc,"Cayman: vertex surface size, pitch or alignment");
+    /* The hardware clamps to the declared full texture. Subrectangle
+     * clamp needs an independent texture view or a shader, not a guess. */
+    if(tag_val(tags,CT_SRCX,0) || tag_val(tags,CT_SRCY,0) ||
+       tag_val(tags,CT_SRCW,p.sw)<p.sw || tag_val(tags,CT_SRCH,p.sh)<p.sh)
+        return comp_fallback(rc,"Cayman: vertex source subrectangle clamp");
+    if((LONG)tag_val(tags,CT_DESTX,0)<0 || (LONG)tag_val(tags,CT_DESTY,0)<0)
+        return comp_fallback(rc,"Cayman: negative vertex clip origin");
+    p.x0=tag_val(tags,CT_DESTX,0); p.y0=tag_val(tags,CT_DESTY,0);
+    if(p.x0>=p.dw || p.y0>=p.dh) return COMPERR_Success;
+    uint32 cw=tag_val(tags,CT_DESTW,p.dw),ch=tag_val(tags,CT_DESTH,p.dh);
+    p.x1=p.x0+(cw>p.dw-p.x0?p.dw-p.x0:cw);
+    p.y1=p.y0+(ch>p.dh-p.y0?p.dh-p.y0:ch);
+    if(p.x0==p.x1 || p.y0==p.y1) return COMPERR_Success;
+    p.op=op; p.bil=(flags&CF_FILTER)!=0; p.override_alpha=(flags&CF_SRCALPHAOVR)!=0; p.alpha=alpha*(1.0f/65536.0f);
+    BOOL point=TRUE;
+    for(ULONG i=0;i<nt;i++) {
+        if(!tri_get(va,ia,i,v) || !radeon_ni_vertex_valid(v))
+            return comp_fallback(rc,"Cayman: vertex perspective or nonfinite coordinate");
+        if(p.bil && point && !radeon_ni_vertex_point(v)) point=FALSE;
+        /* A full texture uses clamp-last-texel; avoid untested out-of-range
+         * vertex coordinates until clamp cases have their own oracle. */
+        for(unsigned k=0;k<3;k++) if(v[4*k+2]<0 || v[4*k+2]>p.sw || v[4*k+3]<0 || v[4*k+3]>p.sh)
+            return comp_fallback(rc,"Cayman: vertex texture coordinates out of range");
+    }
+    if(point) p.bil=FALSE;
+    BOOL temp=radeon_ni_vertex_needs_temp(&p);
+    /* Combined private staging and scratch, only during this serialized
+     * call. No RAM/VRAM mapping changes or persistent cached texture. */
+    p.temp=rc->res_gpu+RCHIP_RES_STAGING;
+    p.temp_bytes=RCHIP_RES_SCRATCH+SCRATCH_BYTES-RCHIP_RES_STAGING;
+    if(temp && (uint64)p.sp*((p.sh+7u)&~7u)*radeon_ni_vertex_temp_planes(&p)>p.temp_bytes)
+        return comp_fallback(rc,"Cayman: filtered vertex source exceeds scratch");
+    if(!radeon_cayman_vertex_mode_ok(&rc->rs,&p))
+        return comp_fallback(rc,"Cayman: native vertex mode not verified");
+    rc->IExec->MutexObtain(rc->accel_mutex);
+    BOOL ok=rc->accel && ring_kick_wait(rc) && radeon_cayman_vertex_prepare(&rc->rs,&p);
+    uint32 px=0;
+    for(ULONG i=0;ok && i<nt;) {
+        float chunk[NI_VERTEX_CHUNK*12]; uint32 n=0;
+        while(i<nt && n<NI_VERTEX_CHUNK) {
+            tri_get(va,ia,i++,v);
+            float xmin=v[0],xmax=v[0],ymin=v[1],ymax=v[1];
+            for(unsigned k=1;k<3;k++) {
+                if(v[4*k]<xmin)xmin=v[4*k];
+                if(v[4*k]>xmax)xmax=v[4*k];
+                if(v[4*k+1]<ymin)ymin=v[4*k+1];
+                if(v[4*k+1]>ymax)ymax=v[4*k+1];
+            }
+            LONG x0,x1,y0,y1;
+            if(!px_span(xmin,xmax,p.x0,p.x1,&x0,&x1) || !px_span(ymin,ymax,p.y0,p.y1,&y0,&y1)) continue;
+            for(unsigned k=0;k<12;k++) chunk[12*n+k]=v[k];
+            ++n; px+=((uint32)(x1-x0)*(uint32)(y1-y0))>>4;
+        }
+        if(n) {
+            int done=radeon_cayman_vertex_draw(&rc->rs,&p,chunk,n);
+            if(done) submitted=TRUE;
+            ok=done>0;
+        }
+    }
+    /* A filtered call owns the entire temporary surface until GPU idle.
+     * Direct point lists share the normal asynchronous SI-style flush. */
+    if(temp || !ok) {
+        BOOL idle=radeon_cayman_raster_sync(&rc->rs);
+        if(!idle) { rc->ni_rm_ready=FALSE; rc->nodraw++; }
+        ok=ok && idle;
+    } else if(submitted) gfx_arm(rc);
+    rc->IExec->MutexRelease(rc->accel_mutex);
+    if(!ok) return submitted?COMPERR_Generic:comp_fallback(rc,"Cayman: native vertex preparation refused");
+    rc->comp_hw++; rc->comp_mask++; rc->comp_vtx++; rc->comp_px+=px;
+    return COMPERR_Success;
+}
+
+static unsigned ni_p96_format(RGBFTYPE f)
+{
+    switch(f) {
+    case RGBFB_A8R8G8B8:return NI_PIX_ARGB;
+    case RGBFB_R5G6B5:return NI_PIX_565BE;
+    case RGBFB_R5G6B5PC:return NI_PIX_565LE;
+    case RGBFB_R5G5B5:return NI_PIX_555BE;
+    case RGBFB_R5G5B5PC:return NI_PIX_555LE;
+    case RGBFB_B5G6R5PC:return NI_PIX_BGR565LE;
+    case RGBFB_B5G5R5PC:return NI_PIX_BGR555LE;
+    default:return NI_PIX_COUNT;
+    }
+}
+static ULONG cayman_Composite_packed(struct RChip *rc,ULONG op,BOOL solid,struct BitMapExtra *src,
+        struct BitMapExtra *dst,struct BitMapExtra *smask,struct BitMapExtra *dmask,const struct TagItem *tags)
+{
+    ULONG flags=tag_val(tags,CT_FLAGS,0);
+    BOOL override=(flags&CF_SRCALPHAOVR)!=0;
+    if(solid || !src || !dst || src==dst || (op!=1 && op!=3) || dmask || tag_val(tags,CT_DESTMASK,0) ||
+       tag_find(tags,CT_VERTEXARRAY) || tag_find(tags,CT_INDEXARRAY) ||
+       (flags&~(CF_SRCALPHAOVR|CF_IGNOREDESTA|CF_FILTER|COMPFLAG_HardwareOnly)) ||
+       tag_val(tags,CT_SRCALPHA,0x10000)!=0x10000 || tag_val(tags,CT_DESTALPHA,0x10000)!=0x10000 ||
+       tag_val(tags,CT_SCALEX,0x10000)!=0x10000 || tag_val(tags,CT_SCALEY,0x10000)!=0x10000)
+        return comp_fallback(rc,"Cayman: packed composite flags/geometry");
+    unsigned sf=ni_p96_format(src->RenderInfo.RGBFormat),df=ni_p96_format(dst->RenderInfo.RGBFormat),mf=0;
+    if(sf>=NI_PIX_COUNT || df>=NI_PIX_COUNT || (!df && !(flags&CF_IGNOREDESTA) && !(dst->Flags&BMEF_VISIBLE)))
+        return comp_fallback(rc,"Cayman: packed composite format/target alpha");
+    if(!override && (smask || tag_val(tags,CT_SRCMASK,0))) {
+        if(!smask || smask==dst) return comp_fallback(rc,"Cayman: packed source mask missing");
+        RGBFTYPE f=smask->RenderInfo.RGBFormat;
+        mf=f==RGBFB_CLUT||f==RGBFB_ALPHA8?1:f==RGBFB_A8R8G8B8?2:0;
+        if(!mf) return comp_fallback(rc,"Cayman: packed mask format");
+    }
+    if(!radeon_cayman_pixel_composite_ok(&rc->rs,sf,df,op,override,mf))
+        return comp_fallback(rc,"Cayman: packed composite mode not verified");
+    uint32 sx=tag_val(tags,CT_SRCX,0),sy=tag_val(tags,CT_SRCY,0),cx=tag_val(tags,CT_DESTX,0),cy=tag_val(tags,CT_DESTY,0);
+    uint32 sw=tag_val(tags,CT_SRCW,src->Width),sh=tag_val(tags,CT_SRCH,src->Height),cw=tag_val(tags,CT_DESTW,dst->Width),ch=tag_val(tags,CT_DESTH,dst->Height);
+    if(sx>=src->Width || sy>=src->Height || cx>=dst->Width || cy>=dst->Height) return COMPERR_Success;
+    if(sw>src->Width-sx) sw=src->Width-sx;
+    if(sh>src->Height-sy) sh=src->Height-sy;
+    if(cw>dst->Width-cx) cw=dst->Width-cx;
+    if(ch>dst->Height-cy) ch=dst->Height-cy;
+    long long ox=(LONG)tag_val(tags,CT_OFFSETX,0),oy=(LONG)tag_val(tags,CT_OFFSETY,0);
+    long long x0=ox>cx?ox:cx,y0=oy>cy?oy:cy,x1=ox+sw<(long long)cx+cw?ox+sw:(long long)cx+cw,y1=oy+sh<(long long)cy+ch?oy+sh:(long long)cy+ch;
+    if(x1<=x0 || y1<=y0) return COMPERR_Success;
+    uint32 w=x1-x0,h=y1-y0,sb=radeon_ni_pixel_bytes(sf),db=radeon_ni_pixel_bytes(df),mp=0;
+    long long mx=0,my=0;
+    if(mf) {
+        mx=(LONG)tag_val(tags,CT_SRCALPHAX,sx)+x0-ox; my=(LONG)tag_val(tags,CT_SRCALPHAY,sy)+y0-oy;
+        if(mx<0 || my<0 || mx+w>smask->Width || my+h>smask->Height) return comp_fallback(rc,"Cayman: packed mask crop");
+        mp=smask->RenderInfo.BytesPerRow;
+    }
+    if(!rc->accel || !rc->accel_mutex) return comp_fallback(rc,"Cayman: packed acceleration unavailable");
+    uint64 sg=0,dg=0,mg=0;
+    rc->IExec->MutexObtain(rc->accel_mutex);
+    int result=0;
+    if(checked_rect(rc,&src->RenderInfo,sx+x0-ox,sy+y0-oy,w,h,sb,&sg) &&
+       checked_rect(rc,&dst->RenderInfo,x0,y0,w,h,db,&dg) &&
+       (!mf || checked_rect(rc,&smask->RenderInfo,mx,my,w,h,mf==1?1:4,&mg)) && ring_kick_wait(rc)) {
+        result=radeon_cayman_pixel_composite(&rc->rs,sg,src->RenderInfo.BytesPerRow,sf,dg,dst->RenderInfo.BytesPerRow,df,
+            w,h,op,rc->fb_gpu+rc->mem_size,override,mg,mp,mf);
+    }
+    if(result==1) gfx_arm(rc);
+    if(result<0) {rc->ni_rm_ready=FALSE;rc->ni_gpu_fault=TRUE;rc->nodraw++;}
+    rc->IExec->MutexRelease(rc->accel_mutex);
+    if(result<0) return COMPERR_Generic;
+    if(!result) return comp_fallback(rc,"Cayman: packed composite view refused (VRAM, pitch, mask alignment or alias)");
+    rc->comp_hw++;rc->comp_px+=(w*h)>>4;if(mf||override)rc->comp_mask++;
+    return COMPERR_Success;
+}
+static ULONG cayman_Composite_impl(struct RChip *rc, ULONG op, APTR sbm,
+                                  struct BitMapExtra *src, struct BitMapExtra *dst,
+                                  struct BitMapExtra *smask, struct BitMapExtra *dmask,
+                                  const struct TagItem *tags)
+{
+    uint32 so=0,doff=0,sp=0,dp,w,h,pitch,ph,features=0;
+    ULONG flags=tag_val(tags,CT_FLAGS,0);
+    const struct TagItem *tp2=tag_find(tags,CT_PRIVATE2);
+    BOOL solid=sbm==COMPSRC_SOLID || (tp2 && tp2->ti_Data==(ULONG)COMPSRC_SOLID);
+    BOOL has_mask=smask!=NULL || tag_val(tags,CT_SRCMASK,0)!=0;
+    BOOL keep=(flags&CF_IGNOREDESTA)!=0 || (dst && (dst->Flags&BMEF_VISIBLE));
+    BOOL sv=FALSE,dv=FALSE,ms=FALSE,md=FALSE,mm=FALSE,ok=FALSE,committed=FALSE;
+    struct RadeonNIComposite p={0};
+    const uint8 *sa=NULL,*da=NULL;
+    uint32 sl=0,dl=0;
+    uint64 sg=0,dg=0,so_rel=0,do_rel=0;
+    comp_note_kind(rc,op,solid,src,dst,smask,tags);
+    if(rc->dma_fault || rc->ni_gpu_fault) return COMPERR_Generic;
+    if(!rc->accel || !rc->accel_mutex || !dst || (!solid && (!src || src==dst)))
+        return comp_fallback(rc,"Cayman: missing or aliasing bitmap");
+    if(op>14) return comp_fallback(rc,"Cayman: unknown operator");
+    /* Internal min/max equations passed, but differ radically from
+     * graphics.library 54.256. Preserve correct API semantics via fallback
+     * until its actual oracle is known; never advertise them as correct. */
+    if(op>=13) return comp_fallback(rc,"Cayman: Maximum/Minimum software reference differs");
+    if(!(radeon_cayman_composite_modes(&rc->rs)&(1u<<(2*op+(keep?1u:0u)))))
+        return comp_fallback(rc,"Cayman: operator not verified");
+    if(tag_find(tags,CT_VERTEXARRAY))
+        return cayman_comp_vertices(rc,op,flags,keep,solid,src,dst,has_mask,dmask,tags);
+    BOOL has_dmask=dmask!=NULL || tag_val(tags,CT_DESTMASK,0)!=0;
+    ULONG dest_a=tag_val(tags,CT_DESTALPHA,0x10000);
+    BOOL dest_override=(flags&CF_DESTALPHAOVR)!=0;
+    BOOL dest_extra=has_dmask || dest_override || dest_a!=0x10000;
+    if(tag_find(tags,CT_INDEXARRAY) ||
+       (flags&~(CF_SRCALPHAOVR|CF_DESTALPHAOVR|CF_IGNOREDESTA|CF_FILTER|CF_COLOR1MOD|COMPFLAG_HardwareOnly)) ||
+       (dest_extra && (keep || dest_a>0x10000 || (dest_override && !tag_find(tags,CT_DESTALPHA)))))
+        return comp_fallback(rc,"Cayman: destination alpha or unsupported flags");
+    if(dest_override) has_dmask=FALSE; /* explicit constant replaces mask */
+    if(dest_extra && (has_mask || (flags&(CF_SRCALPHAOVR|CF_COLOR1MOD)) || tag_val(tags,CT_SRCALPHA,0x10000)!=0x10000))
+        return comp_fallback(rc,"Cayman: combined source and destination alpha preparation not verified");
+    if((!solid && src->RenderInfo.RGBFormat!=RGBFB_A8R8G8B8) || dst->RenderInfo.RGBFormat!=RGBFB_A8R8G8B8)
+        return cayman_Composite_packed(rc,op,solid,src,dst,smask,dmask,tags);
+    if(!solid && (flags&CF_SRCALPHAOVR)) has_mask=FALSE; /* mask explicitly overridden */
+    if(has_mask && (!smask || smask==dst || !smask->RenderInfo.Memory))
+        return comp_fallback(rc,"Cayman: missing source mask");
+    uint32 sW=solid?(has_mask?smask->Width:dst->Width):src->Width;
+    uint32 sH=solid?(has_mask?smask->Height:dst->Height):src->Height;
+    uint32 dW=dst->Width,dH=dst->Height;
+    uint32 sx=tag_val(tags,CT_SRCX,0),sy=tag_val(tags,CT_SRCY,0);
+    uint32 cx=tag_val(tags,CT_DESTX,0),cy=tag_val(tags,CT_DESTY,0);
+    uint32 sw=tag_val(tags,CT_SRCW,sW),sh=tag_val(tags,CT_SRCH,sH);
+    uint32 cw=tag_val(tags,CT_DESTW,dW),ch=tag_val(tags,CT_DESTH,dH);
+    uint32 scx=tag_val(tags,CT_SCALEX,0x10000),scy=tag_val(tags,CT_SCALEY,0x10000);
+    long long ox=(LONG)tag_val(tags,CT_OFFSETX,0),oy=(LONG)tag_val(tags,CT_OFFSETY,0),x0,y0,x1,y1;
+    uint32 a=tag_val(tags,CT_SRCALPHA,0x10000);
+    BOOL scaled=scx!=0x10000 || scy!=0x10000;
+    BOOL tiled_request=FALSE;
+    uint32 tw=0,th=0;
+    BOOL bil=scaled && (flags&CF_FILTER);
+    if(dest_extra && scaled) return comp_fallback(rc,"Cayman: scaled destination alpha not verified");
+    if(!sW || !sH || !dW || !dH || sW>16384 || sH>16384 || dW>16384 || dH>16384 ||
+       !scx || !scy || scx>0x7fffffffu || scy>0x7fffffffu ||
+       !dst->RenderInfo.Memory || (!solid && !src->RenderInfo.Memory))
+        return comp_fallback(rc,"Cayman: surface geometry or scale");
+    sp=solid?0:src->RenderInfo.BytesPerRow; dp=dst->RenderInfo.BytesPerRow;
+    if((!solid && sp<sW*4) || dp<dW*4 || ((sp|dp)&3))
+        return comp_fallback(rc,"Cayman: surface pitch");
+    if(sx>=sW || sy>=sH || cx>=dW || cy>=dH) return COMPERR_Success;
+    if(sw>sW-sx) sw=sW-sx;
+    if(sh>sH-sy) sh=sH-sy;
+    if(cw>dW-cx) cw=dW-cx;
+    if(ch>dH-cy) ch=dH-cy;
+    if(!sw || !sh || !cw || !ch) return COMPERR_Success;
+    long long bw=((uint64)sw*scx)>>16,bh=((uint64)sh*scy)>>16;
+    x0=ox>(long long)cx?ox:cx; y0=oy>(long long)cy?oy:cy;
+    x1=ox+bw<(long long)(cx+cw)?ox+bw:cx+cw;
+    y1=oy+bh<(long long)(cy+ch)?oy+bh:cy+ch;
+    if(x1<=x0 || y1<=y0) return COMPERR_Success;
+    w=(uint32)(x1-x0); h=(uint32)(y1-y0);
+    pitch=radeon_cayman_packed_pitch(w); ph=radeon_cayman_packed_height(h);
+    tiled_request=!pitch || !ph || (uint64)pitch*ph>0x100000u;
+    if(solid || has_mask || dest_extra || (flags&(CF_SRCALPHAOVR|CF_COLOR1MOD)) || a!=0x10000 || scaled) {
+        features=NI_EXT_COLOR;
+        if(flags&CF_SRCALPHAOVR) features|=NI_EXT_ALPHA_OVERRIDE;
+        if(has_mask) features|=NI_EXT_MASK;
+        if(solid) features|=NI_EXT_SOLID;
+        if(scaled) features|=NI_EXT_SCALE;
+        if(bil) features|=NI_EXT_FILTER;
+        if(has_mask && scaled) features|=NI_EXT_MASK_SCALE;
+        if(has_mask && bil) features|=NI_EXT_MASK_FILTER;
+        if(solid && has_mask) features|=NI_EXT_SOLID_MASK;
+        if(features & ~radeon_cayman_extended_modes(&rc->rs))
+            return comp_fallback(rc,"Cayman: extended feature not verified");
+        uint32 ps=radeon_cayman_packed_pitch(sw),hs=radeon_cayman_packed_height(sh);
+        if((scaled && (!ps || !hs || (uint64)ps*hs>RCHIP_STAGING_BYTES/3 || (uint64)pitch*ph>RCHIP_STAGING_BYTES/3)) ||
+           (keep && op==3 && !scaled && (uint64)pitch*ph>RCHIP_STAGING_BYTES/3)) tiled_request=TRUE;
+    }
+    uint32 rw=scaled?sw:w,rh=scaled?sh:h;
+    so_rel=(uint64)sy*sp+(uint64)sx*4;
+    if(!scaled) so_rel+=(uint64)(y0-oy)*sp+(uint64)(x0-ox)*4;
+    do_rel=(uint64)y0*dp+(uint64)x0*4;
+    uint64 sl64=(uint64)(rh-1)*sp+rw*4,dl64=(uint64)(h-1)*dp+w*4;
+    if(sl64>0xffffffffu || dl64>0xffffffffu) return comp_fallback(rc,"Cayman: rectangle size overflow");
+    sl=(uint32)sl64; dl=(uint32)dl64;
+    if(!solid) {
+        uint64 address=(uint32)src->RenderInfo.Memory+so_rel;
+        if(address+sl>0xffffffffu || (address&3)) return comp_fallback(rc,"Cayman: source address overflow/alignment");
+        sa=(const uint8 *)(uint32)address;
+        sv=rchip_mem_offset(rc,src->RenderInfo.Memory,&so);
+        if(sv && (so_rel>rc->mem_size-so || sl>rc->mem_size-so-so_rel ||
+                  !rchip_mem_contains(rc,so,so_rel+sl))) return comp_fallback(rc,"Cayman: source allocation range");
+        if(!sv && (uint32)src->RenderInfo.Memory>=(uint32)rc->vram_cpu && (uint64)(uint32)src->RenderInfo.Memory-(uint32)rc->vram_cpu<rc->rs.vram_aperture)
+            return comp_fallback(rc,"Cayman: source in reserved VRAM");
+    } else sv=TRUE;
+    uint64 address=(uint32)dst->RenderInfo.Memory+do_rel;
+    if(address+dl>0xffffffffu || (address&3)) return comp_fallback(rc,"Cayman: destination address overflow/alignment");
+    da=(const uint8 *)(uint32)address;
+    dv=rchip_mem_offset(rc,dst->RenderInfo.Memory,&doff);
+    if(dv && (do_rel>rc->mem_size-doff || dl>rc->mem_size-doff-do_rel ||
+              !rchip_mem_contains(rc,doff,do_rel+dl))) return comp_fallback(rc,"Cayman: destination allocation range");
+    if(!dv && (uint32)dst->RenderInfo.Memory>=(uint32)rc->vram_cpu && (uint64)(uint32)dst->RenderInfo.Memory-(uint32)rc->vram_cpu<rc->rs.vram_aperture)
+        return comp_fallback(rc,"Cayman: destination in reserved VRAM");
+    if(!solid && (uint64)(uint32)sa<(uint64)(uint32)da+dl && (uint64)(uint32)da<(uint64)(uint32)sa+sl)
+        return comp_fallback(rc,"Cayman: source/destination alias");
+    if((!sv || !dv) && (!rc->gart || !rc->ni_gart_comp_ready)) return comp_fallback(rc,"Cayman: no verified GART composite path");
+    if(features) {
+        p.op=op; p.keep=keep; p.solid=solid; p.features=features; p.bil=bil;
+        p.sw=rw; p.sh=rh; p.w=w; p.h=h; p.sp=sp; p.dp=dp;
+        p.stepx=65536.0f/(float)scx; p.stepy=65536.0f/(float)scy;
+        p.sx=scaled?(float)(x0-ox)*p.stepx:0.0f; p.sy=scaled?(float)(y0-oy)*p.stepy:0.0f;
+        p.override_alpha=(flags&CF_SRCALPHAOVR)!=0;
+        for(unsigned k=0;k<4;k++) p.color[k]=1.0f;
+        if(flags&CF_COLOR1MOD) comp_color(tags,1,p.color);
+        /* SI semantics: modulate RGBA by Color1, replace alpha with mask,
+         * then apply SrcAlpha modulation or override. */
+        if(has_mask || p.override_alpha) p.color[3]=1.0f;
+        p.color[3]*=(a>0x10000?0x10000:a)*(1.0f/65536.0f);
+        if(solid) {
+            float c[4]; comp_color(tags,0,c);
+            p.solid_argb=((uint32)(c[3]*255.0f+0.5f)<<24)|((uint32)(c[0]*255.0f+0.5f)<<16)|
+                         ((uint32)(c[1]*255.0f+0.5f)<<8)|(uint32)(c[2]*255.0f+0.5f);
+        }
+        if(dest_extra) {
+            p.dest_alpha=dest_a*(1.0f/65536.0f);
+            p.dest_mode=dest_override?2:1;
+            if(has_dmask) {
+                uint8 sel[4]; uint32 swap,mo;
+                if(scaled || !dmask || !dmask->RenderInfo.Memory || !dmask->Width || !dmask->Height)
+                    return comp_fallback(rc,"Cayman: destination mask geometry");
+                RGBFTYPE mf=dmask->RenderInfo.RGBFormat;
+                if(mf==RGBFB_CLUT || mf==RGBFB_ALPHA8) { p.dest_mask_bpp=1; p.dest_mask_alpha=0; }
+                else if(comp_format(mf,sel,&swap)) { p.dest_mask_bpp=4; p.dest_mask_alpha=sel[3]; }
+                else return comp_fallback(rc,"Cayman: destination mask format");
+                p.dest_mode=(p.dest_mask_bpp==1?3:5)+(dest_a!=0x10000);
+                long long mx=(LONG)tag_val(tags,CT_DESTALPHAX,cx)+x0-cx;
+                long long my=(LONG)tag_val(tags,CT_DESTALPHAY,cy)+y0-cy;
+                p.dest_mask_pitch=dmask->RenderInfo.BytesPerRow;
+                if(mx<0 || my<0 || mx+w>dmask->Width || my+h>dmask->Height ||
+                   p.dest_mask_pitch<(uint64)dmask->Width*p.dest_mask_bpp)
+                    return comp_fallback(rc,"Cayman: destination mask range");
+                uint64 ma=(uint32)dmask->RenderInfo.Memory, ml=(uint64)(dmask->Height-1)*p.dest_mask_pitch+(uint64)dmask->Width*p.dest_mask_bpp;
+                if(ma+ml>0xffffffffu || (ma<(uint64)(uint32)da+dl && (uint64)(uint32)da<ma+ml))
+                    return comp_fallback(rc,"Cayman: destination mask address or alias");
+                if(rchip_mem_offset(rc,dmask->RenderInfo.Memory,&mo)) {
+                    if(ml>rc->mem_size-mo || !rchip_mem_contains(rc,mo,ml)) return comp_fallback(rc,"Cayman: destination mask VRAM range");
+                } else if(ma>=(uint32)rc->vram_cpu && ma-(uint32)rc->vram_cpu<rc->rs.vram_aperture)
+                    return comp_fallback(rc,"Cayman: destination mask reserved VRAM");
+                p.dest_mask=(const uint8 *)(uint32)(ma+(uint64)my*p.dest_mask_pitch+(uint64)mx*p.dest_mask_bpp);
+            }
+            if(!radeon_cayman_dest_alpha_ok(&rc->rs,op,p.dest_mode))
+                return comp_fallback(rc,"Cayman: destination alpha mode not verified");
+        }
+        if(has_mask) {
+            uint8 sel[4]; uint32 swap;
+            RGBFTYPE mf=smask->RenderInfo.RGBFormat;
+            if(mf==RGBFB_CLUT || mf==RGBFB_ALPHA8) { p.mask_bpp=1; p.mask_alpha=0; }
+            else if(comp_format(mf,sel,&swap)) { p.mask_bpp=4; p.mask_alpha=sel[3]; }
+            else return comp_fallback(rc,"Cayman: mask pixel format");
+            p.mask=smask->RenderInfo.Memory; p.mask_pitch=smask->RenderInfo.BytesPerRow;
+            p.mask_width=smask->Width; p.mask_height=smask->Height;
+            long long mx=(LONG)tag_val(tags,CT_SRCALPHAX,sx), my=(LONG)tag_val(tags,CT_SRCALPHAY,sy);
+            if(!scaled) { mx+=x0-ox; my+=y0-oy; }
+            if(mx < -16384 || my < -16384 || mx > 16384 || my > 16384)
+                return comp_fallback(rc,"Cayman: mask coordinate overflow");
+            p.mask_x=(LONG)mx; p.mask_y=(LONG)my;
+            if(p.mask_x < -16384 || p.mask_y < -16384 || p.mask_x>16384 || p.mask_y>16384 ||
+               !p.mask_width || !p.mask_height || p.mask_width>16384 || p.mask_height>16384 ||
+               p.mask_pitch<p.mask_width*p.mask_bpp ||
+               (uint64)(uint32)p.mask+(uint64)p.mask_pitch*p.mask_height>0xffffffffu)
+                return comp_fallback(rc,"Cayman: mask range");
+        }
+    }
+    uint32 mask_len=0, mask_off=0;
+    BOOL mask_ram=FALSE;
+    if(p.mask && !p.override_alpha) {
+        uint64 mlen=(uint64)(p.mask_height-1)*p.mask_pitch+p.mask_width*p.mask_bpp;
+        if(!mlen || mlen>0xffffffffu) return comp_fallback(rc,"Cayman: mask length");
+        mask_len=(uint32)mlen;
+        if(rchip_mem_offset(rc,p.mask,&mask_off)) {
+            if(mask_len>rc->mem_size-mask_off || !rchip_mem_contains(rc,mask_off,mask_len)) return comp_fallback(rc,"Cayman: mask VRAM range");
+            p.mask_gpu=rc->fb_gpu+mask_off;
+        } else {
+            if((uint32)p.mask>=(uint32)rc->vram_cpu && (uint64)(uint32)p.mask-(uint32)rc->vram_cpu<rc->rs.vram_aperture)
+                return comp_fallback(rc,"Cayman: mask in reserved VRAM");
+            mask_ram=rc->gart && rc->ni_gart_comp_ready && (radeon_cayman_native_mask_modes(&rc->rs)&p.mask_bpp) && mask_len<=16u*1024u*1024u;
+        }
+    }
+    /* A large request is divided into independently rendered rectangles.
+     * Validate all geometry before writing any destination pixels. Source
+     * crops retain the filter halo; mask coordinates follow the crop. */
+    if(tiled_request) {
+        /* Fit whole scanline bands whenever the pitch permits. The earlier
+         * fixed 512x64 subdivision repeated the full pipeline needlessly. */
+        tw=w<2048?w:2048;
+        uint32 maxbytes=features?RCHIP_STAGING_BYTES/3:SCRATCH_BYTES;
+        uint32 rowpitch=radeon_cayman_packed_pitch(tw);
+        uint32 maxrows=rowpitch?(maxbytes/rowpitch)&~7u:0;
+        if(!maxrows) return comp_fallback(rc,"Cayman: tile output geometry");
+        th=h<maxrows?h:maxrows; if(th>2048) th=2048;
+        if(p.mask && (uint64)(uint32)p.mask<(uint64)(uint32)da+dl &&
+           (uint64)(uint32)da<(uint64)(uint32)p.mask+mask_len)
+            return comp_fallback(rc,"Cayman: tiled mask/destination alias");
+        if(features && scaled) {
+            /* Conservative bound includes rounding and two extra texels. */
+            for(;;) {
+                double bx=(double)tw*p.stepx+4.0, by=(double)th*p.stepy+4.0;
+                uint32 swb=bx>=p.sw?p.sw:(uint32)bx+1u, shb=by>=p.sh?p.sh:(uint32)by+1u;
+                uint32 a1=radeon_cayman_packed_pitch(swb), a2=radeon_cayman_packed_height(shb);
+                if(a1 && a2 && (uint64)a1*a2<=RCHIP_STAGING_BYTES/3) break;
+                if(tw==1 && th==1) return comp_fallback(rc,"Cayman: extreme downscale exceeds staging capacity");
+                if(tw>1 && (th==1 || bx>=by)) tw=(tw+1)/2;
+                else th=(th+1)/2;
+            }
+            for(uint32 y=0;y<h;y+=th) for(uint32 x=0;x<w;x+=tw) {
+                uint32 sx0,sy0,ssw,ssh; float fx,fy;
+                uint32 ww=w-x<tw?w-x:tw,hh=h-y<th?h-y:th;
+                if(!radeon_cayman_tile_axis(p.sx,p.stepx,x,ww,p.sw,&sx0,&ssw,&fx) ||
+                   !radeon_cayman_tile_axis(p.sy,p.stepy,y,hh,p.sh,&sy0,&ssh,&fy) ||
+                   !radeon_cayman_packed_pitch(ssw) || !radeon_cayman_packed_height(ssh) ||
+                   (uint64)radeon_cayman_packed_pitch(ssw)*radeon_cayman_packed_height(ssh)>RCHIP_STAGING_BYTES/3)
+                    return comp_fallback(rc,"Cayman: tiled source geometry");
+            }
+        }
+    }
+    rc->IExec->MutexObtain(rc->accel_mutex);
+    /* SI-style fast path: no staging, no destination readback, no fence
+     * between adjacent draws. WaitBlitter/CPU/DMA/RM and the trailing
+     * flush own synchronization. For GART/masks/filtered sources use the
+     * established synchronous preparation below. */
+    if(rc->accel && sv && dv && keep && op==3 && !solid && !has_mask && !bil &&
+       a==0x10000 && !(flags&CF_COLOR1MOD) && ring_kick_wait(rc)) {
+        float stepx=65536.0f/(float)scx,stepy=65536.0f/(float)scy;
+        float fx=scaled?(float)(x0-ox)*stepx:0.0f,fy=scaled?(float)(y0-oy)*stepy:0.0f;
+        int direct=radeon_cayman_composite_visible(&rc->rs,rc->fb_gpu+so+so_rel,sp,rw,rh,
+                    rc->fb_gpu+doff+do_rel,dp,w,h,fx,fy,stepx,stepy,(flags&CF_SRCALPHAOVR)!=0);
+        if(direct) {
+            if(direct>0) gfx_arm(rc); else { rc->ni_rm_ready=FALSE; rc->nodraw++; }
+            rc->IExec->MutexRelease(rc->accel_mutex);
+            if(direct<0) return COMPERR_Generic;
+            rc->comp_hw++; rc->comp_px+=(w*h)>>4; if(features) rc->comp_mask++;
+            return COMPERR_Success;
+        }
+    }
+    /* Match the existing asynchronous SI/NI direct path: a shared trailing
+     * fence, no private upload or full wait for each eligible masked draw. */
+    if(rc->accel && !rc->dma_fault && !rc->ni_gpu_fault && !solid && sv && dv && p.mask_gpu && !mask_ram &&
+       !((so_rel+so)&255u) && !(sp&255u) && !(h&7u) &&
+       rchip_mem_contains(rc,(uint64)so+so_rel,(uint64)sp*h) &&
+       rchip_mem_contains(rc,((uint64)doff+do_rel)&~255ULL,(uint64)dp*((h+7u)&~7u)) &&
+       ring_kick_wait(rc)) {
+        p.src=rc->fb_gpu+so+so_rel; p.dst=rc->fb_gpu+doff+do_rel;
+        int direct=radeon_cayman_composite_mask_direct(&rc->rs,&p);
+        if(direct) {
+            if(direct>0) gfx_arm(rc); else { rc->ni_rm_ready=FALSE; rc->ni_gpu_fault=TRUE; rc->nodraw++; }
+            rc->IExec->MutexRelease(rc->accel_mutex);
+            if(direct<0) return COMPERR_Generic;
+            rc->comp_hw++; rc->comp_px+=(w*h)>>4; rc->comp_mask++;
+            return COMPERR_Success;
+        }
+    }
+    ok=rc->accel && ring_kick_wait(rc) && radeon_cayman_raster_sync(&rc->rs);
+    uint64 scratch=rc->res_gpu+RCHIP_RES_SCRATCH;
+    BOOL ram=!sv || !dv || mask_ram;
+    if(ok) {
+        sg=solid?0:rc->fb_gpu+so+so_rel; dg=rc->fb_gpu+doff+do_rel;
+        if(ram) {
+            rchip_gart_begin(rc);
+            if(!sv) { ms=rchip_gart_map(rc,sa,sl,TRUE,&sg); ok=ms; }
+            if(ok && !dv) {
+                /* Existing destination is read by the blend, then written. */
+                rc->IExec->CacheClearE((APTR)da,dl,CACRF_ClearD);
+                md=rchip_gart_map(rc,da,dl,FALSE,&dg); ok=md;
+            }
+            /* Optional mask mapping: if it cannot be mapped, the existing
+             * validated CPU mask staging remains available. */
+            if(ok && mask_ram) { mm=rchip_gart_map(rc,p.mask,mask_len,TRUE,&p.mask_gpu); if(!mm) p.mask_gpu=0; }
+        }
+    }
+    if(ok && tiled_request) {
+        for(uint32 y=0;ok && y<h;y+=th) for(uint32 x=0;ok && x<w;x+=tw) {
+            uint32 ww=w-x<tw?w-x:tw,hh=h-y<th?h-y:th;
+            uint32 pp=radeon_cayman_packed_pitch(ww);
+            uint64 dest=dg+(uint64)y*dp+(uint64)x*4;
+            uint32 bx=x,by=y,ssw=ww,ssh=hh; float fx=0,fy=0;
+            if(features && scaled &&
+               (!radeon_cayman_tile_axis(p.sx,p.stepx,x,ww,p.sw,&bx,&ssw,&fx) ||
+                !radeon_cayman_tile_axis(p.sy,p.stepy,y,hh,p.sh,&by,&ssh,&fy))) { ok=FALSE; break; }
+            uint64 source=solid?0:sg+(uint64)by*sp+(uint64)bx*4;
+            if(features) {
+                struct RadeonNIComposite tile=p;
+                tile.src=source; tile.dst=dest; tile.out=scratch;
+                tile.temp=rc->res_gpu+RCHIP_RES_STAGING; tile.temp_bytes=RCHIP_STAGING_BYTES;
+                tile.temp_cpu=rc->vram_cpu+rc->res_off+RCHIP_RES_STAGING;
+                tile.w=ww; tile.h=hh; tile.sw=ssw; tile.sh=ssh; tile.sx=fx; tile.sy=fy;
+                tile.mask_x+=(int32)bx; tile.mask_y+=(int32)by;
+                if(tile.dest_mask) tile.dest_mask+=(uint64)y*p.dest_mask_pitch+(uint64)x*p.dest_mask_bpp;
+                int direct=dv?radeon_cayman_composite_visible_extended(&rc->rs,&tile):0;
+                if(direct) { committed=TRUE; ok=direct>0; continue; }
+                ok=radeon_cayman_composite_extended(&rc->rs,&tile);
+            } else ok=radeon_cayman_composite_argb(&rc->rs,op,keep,source,dest,scratch,
+                             rc->res_gpu+RCHIP_RES_STAGING,RCHIP_STAGING_BYTES,sp,dp,ww,hh);
+            if(ok) {
+                committed=TRUE;
+                if(dv) ok=copy_rect(rc,dest,dp,scratch,pp,ww*4,hh,FALSE) && ring_kick_wait(rc);
+                else ok=radeon_cayman_cp_copy_rows(&rc->rs,scratch,pp,dest,dp,ww*4,hh);
+            }
+        }
+    } else if(ok) {
+        BOOL direct_done=FALSE;
+        if(features) {
+            p.src=sg; p.dst=dg; p.out=scratch; p.temp=rc->res_gpu+RCHIP_RES_STAGING;
+            p.temp_cpu=rc->vram_cpu+rc->res_off+RCHIP_RES_STAGING; p.temp_bytes=RCHIP_STAGING_BYTES;
+            int direct=dv?radeon_cayman_composite_visible_extended(&rc->rs,&p):0;
+            if(direct) { committed=TRUE; ok=direct>0; direct_done=TRUE; }
+            else ok=radeon_cayman_composite_extended(&rc->rs,&p);
+        } else ok=radeon_cayman_composite_argb(&rc->rs,op,keep,sg,dg,scratch,
+                                      rc->res_gpu+RCHIP_RES_STAGING,RCHIP_STAGING_BYTES,sp,dp,w,h);
+        if(ok && !direct_done) {
+            committed=TRUE;
+            if(dv) ok=copy_rect(rc,dg,dp,scratch,pitch,w*4,h,FALSE) && ring_kick_wait(rc);
+            else ok=radeon_cayman_cp_copy_rows(&rc->rs,scratch,pitch,dg,dp,w*4,h);
+        }
+    }
+    if(ram) {
+        rc->gart_calls++;
+        if(!ok) rc->gart_fails++;
+        if(radeon_cayman_cp_idle(&rc->rs)) {
+            rchip_gart_finish(rc);
+            if(md) { rchip_gart_unmap(rc,da,dl,FALSE); rc->IExec->CacheClearE((APTR)da,dl,CACRF_InvalidateD); }
+            if(ms) rchip_gart_unmap(rc,sa,sl,TRUE);
+            if(mm) rchip_gart_unmap(rc,p.mask,mask_len,TRUE);
+        } else if(ms || md || mm) {
+            /* Do not release pages while a timed-out GPU may still own them. */
+            rc->ni_rm_ready=FALSE; rc->ni_gpu_fault=TRUE; rc->gart_quarantined=TRUE;
+            committed=TRUE;
+            DCHIP("cayman: translated composite timed out; pages and GART window retained until reset");
+        }
+    }
+    if(!ok && (!radeon_cayman_cp_idle(&rc->rs) || rc->dma_fault)) {
+        rc->ni_rm_ready=FALSE; rc->ni_gpu_fault=TRUE; committed=TRUE;
+    }
+    rc->IExec->MutexRelease(rc->accel_mutex);
+    if(!ok) {
+        if(committed) return COMPERR_Generic; /* no replay of partial writes */
+        return comp_fallback(rc,"Cayman: staged render or GART mapping failed");
+    }
+    rc->comp_hw++; rc->comp_px+=(w*h)>>4;
+    if(features) rc->comp_mask++;
+    return COMPERR_Success;
+}
+
 static ULONG rchip_Composite_impl(struct BoardInfo *bi, ULONG op, APTR sbm, APTR dbm,
                                   struct BitMapExtra *src, struct BitMapExtra *dst,
                                   struct BitMapExtra *smask, struct BitMapExtra *dmask,
@@ -1720,6 +2809,8 @@ static ULONG rchip_Composite_impl(struct BoardInfo *bi, ULONG op, APTR sbm, APTR
     uint32 sswap = 0, dswap = 0, mswap = 0, soff = 0, doff = 0, moff = 0;
     (void)bi; (void)dbm;
 
+    if (rc && rc->rs.chip == CHIP_CAYMAN)
+        return cayman_Composite_impl(rc,op,sbm,src,dst,smask,dmask,tags);
     if (!rc || !rc->gfx2d || !radeon_si_gfx_composite_ok(&rc->rs))
         return 3;
     if (op > 14)
@@ -2013,19 +3104,41 @@ static ULONG rchip_Composite_impl(struct BoardInfo *bi, ULONG op, APTR sbm, APTR
     return 0;
 }
 
+static BOOL composite_bitmap_guard(struct RChip *rc,const struct BitMapExtra *bm)
+{
+    if(!bm || !bm->RenderInfo.Memory || !bm->Width || !bm->Height) return TRUE;
+    RGBFTYPE f=bm->RenderInfo.RGBFormat;
+    if(!fmt_rgb(f) && f!=RGBFB_ALPHA8) return TRUE;
+    uint32 off=0;
+    if(!rchip_mem_offset(rc,bm->RenderInfo.Memory,&off)) return TRUE;
+    unsigned bpp=f==RGBFB_ALPHA8?1:rchip_format_bpp(f);
+    if(checked_rect(rc,&bm->RenderInfo,0,0,bm->Width,bm->Height,bpp,NULL)) return TRUE;
+    ++rc->rect_rejects; ++rc->nodraw;
+    if(rc->rect_rejects<=32) DCHIP("guard: composite bitmap %p %ux%u pitch %u format %lu",bm->RenderInfo.Memory,
+        (unsigned)bm->Width,(unsigned)bm->Height,(unsigned)bm->RenderInfo.BytesPerRow,(unsigned long)f);
+    return FALSE;
+}
 static ULONG rchip_Composite(struct BoardInfo *bi, ULONG op, APTR sbm, APTR dbm,
                              struct BitMapExtra *src, struct BitMapExtra *dst,
                              struct BitMapExtra *smask, struct BitMapExtra *dmask,
                              const struct TagItem *tags)
 {
+    if (g_rchip && g_rchip->resetting) return COMPERR_Generic;
     uint64 t0 = radeon_ticks();
+    struct RChip *rc=g_rchip;
+    BOOL solid=sbm==COMPSRC_SOLID || tag_val(tags,CT_PRIVATE2,0)==(ULONG)COMPSRC_SOLID;
     ULONG r = rchip_Composite_impl(bi, op, sbm, dbm, src, dst, smask, dmask, tags);
+    if(r==3 && rc && rc->rs.chip==CHIP_CAYMAN &&
+       ((!solid && !composite_bitmap_guard(rc,src)) || !composite_bitmap_guard(rc,dst) ||
+       !composite_bitmap_guard(rc,smask) || !composite_bitmap_guard(rc,dmask) ||
+       !rchip_accel_sync_checked(rc))) r=COMPERR_Generic;
     if (g_rchip) { g_rchip->slot_ticks[7] += radeon_ticks() - t0; g_rchip->slot_calls[7]++; }
     return r;
 }
 
 static void rchip_WaitBlitter(struct BoardInfo *bi)
 {
+    if (g_rchip && g_rchip->resetting) return;
     uint64 t0 = radeon_ticks();
     (void)bi;
     rchip_accel_sync(g_rchip);
@@ -2209,7 +3322,9 @@ static void diag_consistency(struct RChip *rc, UBYTE *area, uint32 aoff)
     diag_report("DMA copy (CPU -> GPU -> CPU)", bad);
 
     if (!rc->gfx2d) {
-        DCHIP("diag: 3D engine not available -- 3D consistency tests skipped");
+        if (rc->rs.chip==CHIP_CAYMAN && radeon_cayman_render_ok(&rc->rs))
+            DCHIP("diag: native VLIW4 render verified (composite %08lx, raster %05lx); GCN-only tests not applicable", (unsigned long)radeon_cayman_composite_modes(&rc->rs),(unsigned long)radeon_cayman_raster_modes(&rc->rs));
+        else DCHIP("diag: 3D engine not available -- 3D consistency tests skipped");
         return;
     }
     /* 3D fill: 256 x 64 pixels, 32 bit, pitch 1024 */
@@ -2432,6 +3547,7 @@ static void dma_resume(struct RChip *rc)
     rc->ring_wptr = 0;
     rc->ring_pending = 0;
     rc->ring_busy = FALSE;
+    rc->dma_fault = FALSE;
     rc->ring_rptr_seen = 0;
     rad_wreg32(rs, DMA_RB_WPTR, 0);
     rad_wreg32(rs, DMA_RB_CNTL, rb_cntl | DMA_RB_ENABLE);
@@ -2454,23 +3570,68 @@ void rchip_accel_dma_restart(struct RChip *rc)
     DCHIP("gfx reset: DMA engine running again");
 }
 
+/* Chips whose DMA engine this file drives: Southern Islands (Tahiti..Oland,
+ * as before) and, since 0.64, Cayman.  Barts/Turks/Caicos share the Northern
+ * Islands engine but are not enabled: nobody has tested them. */
+static BOOL dma_chip_supported(enum radeon_family chip)
+{
+    return (chip >= CHIP_TAHITI && chip <= CHIP_OLAND) || chip == CHIP_CAYMAN;
+}
+
+/* Reinstall the accelerated slots on a fresh BoardInfo after an AmigaOS
+ * FAST reboot.  The DMA/CP rings, mutex and trailing-flush task are resident
+ * with the kernel modules and must be reused, not started a second time. */
+void rchip_accel_rebind(struct RChip *rc, struct BoardInfo *bi)
+{
+    struct RadeonState *rs;
+    if (!rc || !bi) return;
+    rs = &rc->rs;
+
+    mark_FillRectFB    = (APTR)bi->FillRectFB;
+    mark_BlitRectFB    = (APTR)bi->BlitRectFB;
+    mark_BlitRectNMCFB = (APTR)bi->BlitRectNoMaskCompleteFB;
+    mark_InvertRectFB  = (APTR)bi->InvertRectFB;
+    mark_BlitTemplateFB = (APTR)bi->BlitTemplateFB;
+    mark_BlitPatternFB = (APTR)bi->BlitPatternFB;
+
+    if (!rc->accel || !RCHIP_DMA_SLOTS)
+        return;
+
+    bi->FillRect               = rchip_FillRect;
+    bi->BlitRect               = rchip_BlitRect;
+    bi->BlitRectNoMaskComplete = rchip_BlitRectNMC;
+    bi->WaitBlitter            = rchip_WaitBlitter;
+    if (rs->chip == CHIP_CAYMAN && radeon_cayman_composite_modes(rs))
+        bi->_fp50 = (void (*)(void))rchip_Composite;
+    if (rc->gfx2d ||
+        (rs->chip == CHIP_CAYMAN &&
+         (radeon_cayman_raster_modes(rs) & NI_RASTER_STAGED))) {
+        if (rc->gfx2d && radeon_si_gfx_composite_ok(rs))
+            bi->_fp50 = (void (*)(void))rchip_Composite;
+        bi->InvertRect   = rchip_InvertRect;
+        bi->BlitTemplate = rchip_BlitTemplate;
+        bi->BlitPattern  = rchip_BlitPattern;
+    }
+}
+
 /* Called from HardwareInit after the BoardInfo vtable is filled.
  * res_off: offset of the reserved block in board memory. */
 void rchip_accel_init(struct RChip *rc, struct BoardInfo *bi)
 {
     struct RadeonState *rs = &rc->rs;
 
-    /* the markers graphics.library has put into the fallback slots */
+    /* The fallback markers are captured again when binding a new
+     * BoardInfo; acceleration is initialized only on the first boot. */
     mark_FillRectFB    = (APTR)bi->FillRectFB;
     mark_BlitRectFB    = (APTR)bi->BlitRectFB;
     mark_BlitRectNMCFB = (APTR)bi->BlitRectNoMaskCompleteFB;
-    mark_InvertRectFB   = (APTR)bi->InvertRectFB;
+    mark_InvertRectFB  = (APTR)bi->InvertRectFB;
     mark_BlitTemplateFB = (APTR)bi->BlitTemplateFB;
-    mark_BlitPatternFB  = (APTR)bi->BlitPatternFB;
+    mark_BlitPatternFB = (APTR)bi->BlitPatternFB;
     rc->accel = FALSE;
 
-    if (rs->chip < CHIP_TAHITI || rs->chip > CHIP_OLAND) {
-        DCHIP("accel: DMA acceleration is implemented for Southern Islands only -- graphics.library draws");
+    if (!dma_chip_supported(rs->chip)) {
+        DCHIP("accel: DMA acceleration is implemented for Southern Islands and Cayman only -- graphics.library draws");
         return;
     }
     if (!rc->res_off) {
@@ -2482,6 +3643,8 @@ void rchip_accel_init(struct RChip *rc, struct BoardInfo *bi)
         return;
     }
 
+    if (rs->chip == CHIP_CAYMAN)
+        DCHIP("accel: Cayman (Northern Islands): DMA engine of cayman_dma_resume(), CONSTANT_FILL not verified on this chip -- self-test decides");
     dma_resume(rc);
 
     if (!dma_selftest(rc)) {
@@ -2497,30 +3660,24 @@ void rchip_accel_init(struct RChip *rc, struct BoardInfo *bi)
         return;
     }
     rchip_gfx_2d_init(rc);
-    if (RCHIP_DMA_SLOTS) {
-        /* only the main slots; the *FB (default) slots keep graphics.library's */
-        bi->FillRect               = rchip_FillRect;
-        bi->BlitRect               = rchip_BlitRect;
-        bi->BlitRectNoMaskComplete = rchip_BlitRectNMC;
-        bi->WaitBlitter            = rchip_WaitBlitter;
-        if (rc->gfx2d) {
-            if (radeon_si_gfx_composite_ok(rs))
-                bi->_fp50 = (void (*)(void))rchip_Composite;
-            bi->InvertRect   = rchip_InvertRect;
-            bi->BlitTemplate = rchip_BlitTemplate;
-            bi->BlitPattern  = rchip_BlitPattern;
-        }
-    }
+    rchip_accel_rebind(rc, bi);
     DCHIP("accel: DMA engine running (ring at VRAM +0x%08lx, fill value %s) -- %s%s",
           (unsigned long)(rc->res_off + RES_RING), rc->fill_swap ? "swapped" : "as is",
           RCHIP_DMA_SLOTS ? "FillRect, BlitRect, BlitRectNoMaskComplete accelerated in card memory"
                           : "not used for drawing, graphics.library draws",
           rc->gfx2d ? ", 3D engine first (all raster ops); InvertRect, BlitTemplate, "
                       "BlitPattern on the 3D engine" : "");
-    if (bi->_fp50)
+    if (bi->_fp50 && rs->chip == CHIP_CAYMAN)
+        DCHIP("accel: Cayman VLIW4 composite slot 50: verified mode mask 0x%lx; restricted ARGB8888 surfaces", (unsigned long)radeon_cayman_composite_modes(rs));
+    else if (bi->_fp50)
         DCHIP("accel: composite (BoardInfo slot 50) on the 3D engine: 15 Porter-Duff operators, 32 bit formats");
     else
         DCHIP("accel: composite stays with graphics.library");
+    if (rs->chip==CHIP_CAYMAN && rc->gfx) {
+        rchip_gart_init(rc);
+        DCHIP("accel: Cayman direct raster %s; shared trailing flush, staged non-copy ROP fallback, DMA for short/contiguous blocks",
+              radeon_cayman_raster_fast(rs)?"enabled":"disabled (guard test not passed)");
+    }
     rchip_diag(rc);
 }
 

@@ -28,6 +28,9 @@
 #include "rchip/rchip.h"
 
 #define MEM_MAX_BLOCKS  2048
+#ifndef CAYMAN_MEM_TRACE
+#define CAYMAN_MEM_TRACE 0
+#endif
 
 struct mem_block {
     uint32 off;
@@ -39,6 +42,13 @@ static struct mem_block blocks[MEM_MAX_BLOCKS];
 static int    n_blocks;
 static uint32 mem_used;
 static APTR   mem_mutex;
+
+void rchip_mem_forget(void)
+{
+    mem_mutex = NULL;
+    n_blocks = 0;
+    mem_used = 0;
+}
 
 static void mem_lock(struct RChip *rc)
 {
@@ -89,8 +99,11 @@ BOOL rchip_mem_init(struct RChip *rc)
     block_insert(0, 0, rc->mem_size, FALSE);
     mem_mutex = rc->IExec->AllocSysObjectTags(ASOT_MUTEX,
         ASOMUTEX_Recursive, FALSE, TAG_END);
-    if (!mem_mutex)
-        DCHIP("mem: no mutex -- card memory is not protected against concurrent calls");
+    if (!mem_mutex) {
+        n_blocks=0;
+        DCHIP("mem: no mutex -- refusing unprotected card memory allocator");
+        return FALSE;
+    }
     DCHIP("mem: %lu KB card memory, blocks aligned to %u bytes",
           (unsigned long)(rc->mem_size >> 10), (unsigned)RCHIP_MEM_ALIGN);
     return TRUE;
@@ -114,13 +127,31 @@ BOOL rchip_mem_offset(const struct RChip *rc, const void *mem, uint32 *off)
     return TRUE;
 }
 
+/* Search the live allocation, not just the PCI aperture. Interior
+ * RenderInfo addresses are legitimate, crossing a block boundary is not. */
+BOOL rchip_mem_contains(struct RChip *rc,uint64 off,uint64 bytes)
+{
+    BOOL ok=FALSE;
+    if(!rc || !bytes || off>=rc->mem_size || bytes>rc->mem_size-off) return FALSE;
+    mem_lock(rc);
+    int lo=0, hi=n_blocks-1;
+    while(lo<=hi) {
+        int i=(lo+hi)/2;
+        const struct mem_block *b=&blocks[i];
+        if(off<b->off) hi=i-1;
+        else if(off>=(uint64)b->off+b->size) lo=i+1;
+        else { ok=b->used && bytes<=(uint64)b->off+b->size-off; break; }
+    }
+    mem_unlock(rc);
+    return ok;
+}
 static APTR rchip_AllocCardMem(struct BoardInfo *bi, ULONG size, BOOL visible, BOOL display)
 {
     struct RChip *rc = g_rchip;
     APTR result = NULL;
     (void)bi; (void)visible; (void)display;
 
-    if (!rc || !n_blocks)
+    if (!rc || !n_blocks || size>rc->mem_size || (uint32)size>0xffffffffu-(RCHIP_MEM_ALIGN-1))
         return NULL;
     uint32 need = ((uint32)size + RCHIP_MEM_ALIGN - 1) & ~(uint32)(RCHIP_MEM_ALIGN - 1);
     if (need == 0)
@@ -148,7 +179,11 @@ static APTR rchip_AllocCardMem(struct BoardInfo *bi, ULONG size, BOOL visible, B
     }
     uint32 lf = result ? 0 : largest_free();
     int nb = n_blocks;
+    uint32 used=mem_used;
     mem_unlock(rc);
+    if(CAYMAN_MEM_TRACE && rc->rs.chip==CHIP_CAYMAN && result)
+        DCHIP("memtrace: alloc %p requested %lu reserved %lu used %lu blocks %d visible %u display %u",result,
+              (unsigned long)size,(unsigned long)need,(unsigned long)used,nb,(unsigned)visible,(unsigned)display);
 
     if (!result)
         DCHIP("mem: AllocCardMem(%lu) failed -- %lu KB used, largest free block %lu KB, %d blocks",
@@ -166,9 +201,14 @@ static BOOL rchip_FreeCardMem(struct BoardInfo *bi, APTR mem)
 
     if (!rc || !rchip_mem_offset(rc, mem, &off))
         return FALSE;
-    /* the DMA engine may still read or write the block */
-    rchip_accel_sync(rc);
-
+    /* Lock order is accel -> allocator. Do not return the block to
+     * the free list on a failed fence, or let another submit intervene. */
+    if(rc->accel_mutex) rc->IExec->MutexObtain(rc->accel_mutex);
+    if(!rchip_accel_idle_checked_locked(rc)) {
+        if(rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
+        DCHIP("mem: FreeCardMem(%p) retained (GPU completion not confirmed)",mem);
+        return FALSE;
+    }
     mem_lock(rc);
     /* blocks are sorted by offset: binary search */
     int lo = 0, hi = n_blocks - 1;
@@ -193,7 +233,11 @@ static BOOL rchip_FreeCardMem(struct BoardInfo *bi, APTR mem)
             break;
         }
     }
+    uint32 used=mem_used; int nb=n_blocks;
     mem_unlock(rc);
+    if(rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
+    if(CAYMAN_MEM_TRACE && rc->rs.chip==CHIP_CAYMAN)
+        DCHIP("memtrace: free %p result %u used %lu blocks %d",mem,(unsigned)found,(unsigned long)used,nb);
 
     if (!found)
         DCHIP("mem: FreeCardMem(%p): not an allocated block", mem);

@@ -263,7 +263,12 @@ force:
 	}
 
 	/* program the new power state */
-	radeon_dpm_set_power_state(rdev);
+	ret = radeon_dpm_set_power_state(rdev);
+	if (ret && rdev->family == CHIP_CAYMAN) {
+		rdev->pm.dpm.requested_ps = rdev->pm.dpm.current_ps;
+		DRM_ERROR("NI state not committed (%d)\n", ret);
+		goto done;
+	}
 
 	/* update current power state */
 	rdev->pm.dpm.current_ps = rdev->pm.dpm.requested_ps;
@@ -283,7 +288,9 @@ force:
 			rdev->pm.dpm.forced_level = level;
 		} else {
 			/* otherwise, user selected level */
-			radeon_dpm_force_performance_level(rdev, rdev->pm.dpm.forced_level);
+			ret = radeon_dpm_force_performance_level(rdev, rdev->pm.dpm.forced_level);
+			if (ret && rdev->family == CHIP_CAYMAN)
+				DRM_ERROR("NI forced level not restored (%d)\n", ret);
 		}
 	}
 

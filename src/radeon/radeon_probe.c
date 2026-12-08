@@ -5,6 +5,7 @@
  * The tool's report (radeon_hw_probe) lives in radeon_hwprobe.c.
  */
 #include "radeon/radeon_hw.h"
+#include "radeon/radeon_build_family.h"
 
 /* Linux radeon_card_posted() (radeon_device.c), minus the two cases that
  * cannot happen here (EFI boot on an Apple MacBook2,1; and "virtual
@@ -137,6 +138,21 @@ BOOL radeon_hw_setup_regs(struct RadeonState *rs, enum radeon_family chip_overri
         *unsupported = TRUE;
         return FALSE;
     }
+#if defined(RADEON_BUILD_NI) || defined(RADEON_BUILD_SI) || defined(RADEON_BUILD_CIK)
+    if (rs->family !=
+#if defined(RADEON_BUILD_NI)
+        RADEON_FAMILY_NI
+#elif defined(RADEON_BUILD_SI)
+        RADEON_FAMILY_SI
+#else
+        RADEON_FAMILY_CIK
+#endif
+        ) {
+        DRAD("wrong driver build (%s); stopping before GPU register access", RAD_BUILD_NAME);
+        *unsupported = TRUE;
+        return FALSE;
+    }
+#endif
     if (rs->mem_space_off) {
         DRAD("memory space off: registers not accessible");
         return FALSE;

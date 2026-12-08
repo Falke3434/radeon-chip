@@ -24,7 +24,7 @@ echten Amigas (AmigaOne X1000/X5000, Sam460, A1222) genauso laufen.
 | Fremdcode | `third_party/atom/` | AtomBIOS-Interpreter aus Linux (unverändert) |
 | | `third_party/radeon/` | Linux-Header `sid.h`, `si_blit_shaders.h` (unverändert) |
 | | `firmware/radeon/` | AMD-Microcode aus linux-firmware (unverändert) |
-| Hardware | `src/radeon/radeon_si_gfx.c` | 3D-Einheit starten (SI), 2D, Composite, Compute |
+| Hardware | `src/radeon/radeon_si_gfx.c` | 3D-Einheit starten (SI/Cayman), 2D, Composite, Compute |
 | Hardware | `src/radeon/radeon_si_gart.c` | GART (VM-Kontext 0) wie Linux gmc_v6_0 |
 | Werkzeug | `tools/shaders/` | Shader-Quellen (llvm-mc -mcpu=tahiti) |
 | Picasso96/AmigaOS | `src/rchip/rchip_gfx.c` | Start der 3D-Einheit im HardwareInit |
@@ -33,7 +33,7 @@ echten Amigas (AmigaOne X1000/X5000, Sam460, A1222) genauso laufen.
 `include/p96/boardinfo.h` beschreibt die BoardInfo von AmigaOS 4 (Offsets
 aus graphics.library und PCIGraphics.card ermittelt).
 
-## 2. Vorgaben: was der Treiber können muss
+## 2. Vorgaben: was der Treiber können muss (Stand 0.64)
 
 Maßstab sind Picasso96/graphics.library von AmigaOS 4.1 und der
 Funktionsumfang von RadeonHD.chip („Fully Working 2D“ ab 0.32) – plus GART,
@@ -41,23 +41,18 @@ voller Grafikspeicher und Mesa.
 
 | Vorgabe | Stand |
 |---|---|
-| Karte übernehmen, VBIOS von der Karte, AtomBIOS | erledigt |
-| Ausgänge DVI / HDMI / DisplayPort, Modi aus der EDID | erledigt (DVI-I bestätigt; HDMI im DVI-Modus, ohne Ton) |
-| EDID an graphics.library (automatische Monitorerkennung) | erledigt |
-| Moduswechsel 8/16/32 Bit | erledigt (640×480 bis 1920×1080 bestätigt) |
-| Farbtabelle in 8 Bit | erledigt |
-| Bildschirme größer als die Anzeige (Panning, Ziehen) | eingebaut, ungeprüft |
-| Hardware-Mauszeiger, verschwindet bei `SetSprite(FALSE)` | erledigt |
-| WaitTOF/WaitVerticalSync: genau einmal pro Rücklauf, kein Hänger | gepollt, wartet auf den nächsten Rücklauf |
-| Vertikal-Interrupt | offen (braucht IH-Ring, RLC-Microcode) |
-| FillRect, BlitRect, BltBitMap (alle Rasteroperationen) beschleunigt | ab 0.17 3D-Einheit (ein Befehl pro Rechteck), DMA-Einheit als Rückfall und für überlappende Kopien; Kartenspeicher, ab 0.25 mit `BIF_BLITTER` |
-| Text (BlitTemplate), Muster, Invertieren beschleunigt | ab 0.19 über die 3D-Einheit |
-| Linien, Planar→Chunky beschleunigt | offen; zeichnet graphics.library mit der CPU |
-| 3D-Einheit mit Microcode starten | ab 0.14 (Ringtest) |
-| Compositing (CompositeTags), auch mit homogenen Texturkoordinaten | ab 0.31 über die 3D-Einheit, ab 0.45 vormultipliziert wie graphics.library, ab 0.49 Quell-Alphamaske, Volltonfarbe, Color1Modulate; Zielmaske, Vertex-Arrays offen |
-| GART (DMA zwischen Hauptspeicher und VRAM) | ab 0.46 (Selbsttest beim Start; Composite und Kopien mit Hauptspeicher, Fence im Hauptspeicher) |
-| voller Grafikspeicher (auch jenseits des 256-MB-Fensters) | offen, nach GART |
-| 3D über Mesa (mesa.library) | offen |
+| VBIOS / ATOM / EDID / Hardware-Mauszeiger | Implementiert für unterstützte Display-Familien; konkrete Karte testen |
+| DVI / HDMI / DisplayPort | DVI-I und HDMI auf CAYMAN bestätigt; DP nicht vollständig hardwarevalidiert |
+| Modi 8/16/32 Bit, Palette und Panning | Implementiert; native 8-/16-Bit-Erweiterungen noch auf Hardware zu prüfen |
+| VBlank | SI-Pfad vorhanden; CAYMAN standardmäßig Polling, Hardware-IH-Selbsttest bestätigt, vollständige P96-IRQ-Zustellung experimentell |
+| FillRect, BlitRect, ROP, Template, Pattern | SI und CAYMAN (DMA / native 3D-Rasterpfade), Selbsttests und Fallbacks |
+| Linien / Planar→Chunky | Softwarepfade |
+| Compositing | SI; CAYMAN VLIW4 mit Quellen-/Zielmasken, Skalierung und begrenzten Vertex-Arrays; nur verifizierte Modi, nicht alle Kombinationen |
+| GART / IB / RM | SI und CAYMAN, VM-Kontext 0; CAYMAN-Transfers inkl. nicht CPU-sichtbarem VRAM nachgewiesen |
+| Mesa | SI mit passendem radeonsi-Port; CAYMAN benötigt noch Gallium r600 und AmigaOS-Winsys |
+| Energieverwaltung | SI und CAYMAN; CAYMAN-Taktwechsel bestätigt, Live-PWM/RPM und thermische Drosselung nicht verifiziert |
+| HDMI-Audio | Displayseite eingerichtet; kein AHI/HDA-Wiedergabetreiber in diesem Projekt |
+
 
 ## 3. Vorgaben der Radeon-Hardware
 
@@ -72,18 +67,16 @@ voller Grafikspeicher und Mesa.
   `ENDIAN_8IN32`; DMA-Ring und -Puffer mit 8in32-Swap; der Füllwert der
   DMA-Einheit wird byte-gedreht geschrieben (Selbsttest stellt das fest).
 * **GPU-Adressen:** VRAM-Offset 0 liegt bei `MC_VM_FB_LOCATION` Bits 15:0
-  << 24 (auf der Testkarte 0xF400000000). GART/VM sind aus, die DMA-Einheit
-  adressiert VRAM physisch – sie erreicht deshalb nur VRAM.
+  << 24. SI und Cayman verwenden zusätzlich GART/VM-Kontext 0; die
+  tatsächliche VRAM-Platzierung und Übersetzung sind kartenspezifisch.
 * **DMA-Einheit (SI):** Adressen und Längen dword-ausgerichtet, höchstens
   0xFFFF8 Bytes je Paket, keine Rechtecke (eine Zeile = ein Paket). HDP
   flush, bevor die Engine liest, was die CPU schrieb; HDP invalidate,
   bevor die CPU liest, was die Engine schrieb.
-* **Reservierter Bereich:** oben im CPU-sichtbaren Fenster 3 MB (bis 0.45: 2 MB), nicht
-  Teil des Kartenspeichers: DMA-Ring (+0), Testbereich (+16 KB),
-  Mauszeiger 64×64 ARGB (+32 KB), Shader (+80 KB), 3D-Testbereich
-  (+96 KB), GFX-Ring 64 KB (+128 KB), Staging für Text/Muster (+256 KB,
-  768 KB), Puffer für überlappende Kopien (+1 MB, 1 MB), GART-Seitentabelle
-  (+2 MB, 128 KB), GART-Dummy-Seite (+2 MB + 128 KB).
+* **Reservierter Bereich:** 5 MB am oberen Ende des CPU-sichtbaren VRAM,
+  siehe `RCHIP_RES_*` in `include/rchip/rchip.h`: DMA-Ring, Testbereich,
+  Cursor, RLC, Shader, GFX-/IH-Ringe, Staging, Scratch, GART-Dummy-Seite
+  und 2 MB GART-Seitentabelle. Nicht Teil des frei allokierbaren VRAM.
 * **Microcode:** Die 3D-Einheit läuft nur mit AMDs Microcode (PFP, ME, CE;
   später RLC). Sie ist in radeon.chip eingebaut (`firmware/radeon/`), wie
   bei RadeonHD.chip.
@@ -197,6 +190,11 @@ schreiben, sonst lesen/Maske löschen/Wert dazu). Absichtlich nicht
 besteht den Selbsttest; möglicherweise werden auch Füllen/Kopieren schneller
 (gleiche Caches/Kanalverteilung). Nicht bewiesen, bis es auf der Karte läuft.
 Alte Einträge 0.34 ff. unverändert.
+
+**0.64 -- CAYMAN-Beschleunigung und getrennte Familienmodule.**
+Alle Änderungen seit 0.63 gehören zu diesem Release. Die zusammengefasste
+Änderungsliste steht in [`../CHANGELOG.md`](../CHANGELOG.md), die technischen
+Details, Hardwarebefunde und offenen Punkte in [`0.64-status.txt`](0.64-status.txt).
 
 **0.63 -- VBIOS auch für HD 5000/6000 (Evergreen, Northern Islands).**
 Noch ungetestet. Diese Chips haben kein ROM_INDEX/ROM_DATA; Linux liest
@@ -1584,32 +1582,29 @@ lib_Revision x); die Stände 1.1 bis 1.8 aus den ersten Tests entsprechen
 
 ## 6. Bauen
 
-`radeon_probe_os4_build.sh` (Docker-Image mit `ppc-amigaos-gcc`) baut
-`build/radeon/radeon.chip` und `radeon_probe` und kopiert sie nach `dist/`.
-Direkt: `make -f Makefile.radeon chip`.
+`./radeon_probe_os4_build.sh` baut mit Docker standardmäßig die drei
+Familienmodule und `radeon_probe` sowie `RadeonInfo` nach `dist/`.
+Direkt: `make -f Makefile.radeon chip-families` (oder `chip-ni`, `chip-si`,
+`chip-cik`; Universalvariante: `chip GPU=ALL`). Die Ausgaben liegen unter
+`build/radeon/`. Native PPC-Builds benötigen das AmigaOS-4-SDK.
 
-Der `.chip` wird mit `-mcrt=newlib -nostartfiles` gelinkt, ohne
-newlib-Laufzeit: `radeon_klibc.c` liefert `memset`, `memcpy`, `memmove`,
-`memcmp`, `strlen`, `strncmp`; Logausgaben gehen direkt auf
-`IExec->DebugPrintF`. Offen bleiben beim Teil-Link nur die
-libgcc-Funktionen für 64-Bit-Division.
+Der `.chip` wird mit `-mcrt=newlib -nostartfiles` gelinkt und mit
+`--strip-debug` verkleinert. `radeon_klibc.c` stellt die benötigten
+C-Bibliotheksfunktionen bereit; Logausgaben gehen an `IExec->DebugPrintF`.
 
-`make -f Makefile.radeon hostcheck ATOM=1` und `hostcheck-test` prüfen den
-Hardware-Teil auf dem Host (x86 und mit `qemu-ppc` als Big Endian).
+Hostprüfungen: `hostcheck`, `hostcheck-test` jeweils mit `ATOM=1` und
+`ATOM=0` sowie `hostcheck-families`. Diese ersetzen weder den PPC-Build
+noch Hardwaretests. Siehe `0.64-status.txt`.
 
 ## 7. Testen (QEMU-AmigaOne mit Passthrough)
 
-Einmalig, solange die Workbench mit RadeonHD.chip läuft: in
-`SYS:Kickstart/Kicklayout` den bestehenden Abschnitt kopieren und als
-zweiten anhängen, darin `LABEL` umbenennen (z. B. `Radeon-Test`) und
-`MODULE Kickstart/RadeonHD.chip` durch `MODULE Kickstart/radeon.chip`
-ersetzen. Der bisherige Eintrag bleibt Standard.
-
-`radeon.chip` nach `SYS:Kickstart/` kopieren, neu starten, „Radeon-Test“
-wählen, in einer Shell `DumpDebugBuffer >RAM:radeon.log`. Beim ersten
-Start passt der gespeicherte Bildschirmmodus (der von RadeonHD.chip)
-nicht; in den ScreenMode-Einstellungen einen `Radeon:`-Modus wählen und
-„Benutzen“ klicken („Speichern“ beträfe auch den Start mit RadeonHD.chip).
+Den bestehenden Kicklayout-Abschnitt kopieren und den alten Eintrag als
+Rückfall beibehalten. Im neuen Abschnitt genau **ein** passendes Modul
+unter Originalnamen aktivieren (siehe README und `Kicklayout-family-modules.txt`).
+Für HD 6950: `MODULE Kickstart/radeon_ni.chip`. Keine Umbenennung.
+Nach Neustart gegebenenfalls einen `Radeon:`-Modus mit „Benutzen“ wählen.
+`DumpDebugBuffer >RAM:radeon.log` und `radeon_probe --all >RAM:probe.txt`
+liefern Diagnoseinformationen. Zuerst HIGH und Standard-Polling testen.
 
 ## 8. Lizenz
 

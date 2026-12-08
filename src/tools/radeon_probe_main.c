@@ -53,6 +53,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include "radeon/radeon_hw.h"
+#include "radeon/radeon_version.h"
+
+static const char vers[] __attribute__((used)) =
+    "$VER: radeon_probe " RADEON_RELEASE_TEXT " (" RADEON_RELEASE_DATE ")";
 
 #ifndef RADEON_HOSTCHECK
 int radeon_gfx_report(void);

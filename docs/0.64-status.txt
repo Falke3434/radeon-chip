@@ -1,0 +1,141 @@
+Radeon-Skeleton 0.64 — 04.12.2026 — experimental source release
+============================================================
+Single consolidated update to 0.63. Full implementation retained from the
+latest development tree; no separate public releases for intermediate work.
+No user ROM or proprietary shader code is bundled. Linux Radeon sources,
+AMD firmware and the project's existing SI code are primary references.
+Recovery/disassembly of RadeonHD 3.7 is supplementary OS4/ABI evidence.
+
+HARDWARE EVIDENCE (during development, not a new final-release test)
+- HD 6950 Cayman 1002:6719, 1 GiB VRAM, 256 MiB CPU-visible aperture;
+  QEMU AmigaOne, MPC7457 PPC, AmigaOS 4.1 big endian.
+- CP scratch/ring drain, DMA fill/copy, GART VM0 RAM<->VRAM, invisible
+  VRAM CP_DMA roundtrip, native IB and qword MEM_WRITE passed.
+- VBIOS-derived SCLK/MCLK measured 800/1250 MHz in HIGH; AUTO observed
+  all three levels (250/150, 500/1250, 800/1250 MHz). VDDC/VDDCI values
+  are tables, not voltage measurements. Live fan PWM/RPM and effective
+  thermal throttling not verified. Fan curve and limits are nominal.
+- Native 30/30 blend modes, 16 ROPs, template/pattern, 104 vertex and
+  156 destination-alpha cases passed their GPU tests. These are specific
+  tested cases, not exhaustive coverage of the Picasso96 API.
+- User feedback on 04.12: 16-bit Workbench mode is noticeably faster. The
+  current log records 1920x1080 depth-16 scanout and passing native raw
+  16-bit odd raster/ROP guards. Some packed-composite flag/geometry cases
+  still fall back to software; no 16-bit acceleration code was changed in
+  this GUI/reboot correction.
+- A8/32-bit two-texture SrcOver and A8 crop tests passed. GfxBench2D
+  CompositeSrcMask 512x512 improved from 180.021 to 1676.471 MPixel/s;
+  Random from 642.922 to 62.629 s. RadeonHD 3.7 reference: 2317.789
+  MPixel/s and 45.899 s. Latest benchmark metadata had a stale numerical
+  chip version (now corrected); compare only matching test settings.
+- HDMI active, unused DVI monitor entered standby; secondary CRTC
+  disabled. RadeonInfo now has a driver-mediated connector inventory,
+  EDID monitor names, HPD/DDC/AUX rescan and manual single-output selection.
+  Selection requires a valid EDID and the current Workbench resolution on
+  the target monitor; failure restores the previous route. Manual monitor switching was confirmed by the Cayman tester. No simultaneous
+  multi-monitor desktops or full PHY power-gating claim.
+- The 06.12 GUI layout and buttons are confirmed by the user. FAST reboot
+  still failed: serial(2).log reports 54 ISI exceptions; PC/CTR 0x6FF7C3E0,
+  with r3=0x6FF7C39C, the preceding boot's PCI device object. The first
+  failing resident entry occurs after the GART reset callback and before
+  hook setup. The previous resident rebind approach has been removed.
+  The module now discards software pointers at resident entry, obtains new
+  PCI/library/BoardInfo objects, and checks prior GPU shutdown state. The
+  reset callback attempts bounded CP/DMA halt and DPM shutdown before the
+  new boot. Confirmed on 08.12 (serial4.log): five Warm Reboots in a row on
+  the HD 6950, all PASS; SI/CIK not yet tested. See docs/0.64-warm-reboot.txt.
+- A short hardware IH test previously received two VBlank interrupts;
+  full continuous Picasso96 delivery remains experimental.
+- SysMon 2D followed by opening a Workbench drawer reproduced DSI at
+  kernel+0x30CE8, DAR=4 (store), even with HIGH and IRQ polling. Ordinary
+  8/32-bit mode switches and GfxBench2D did not reproduce it in the
+  reported runs. Root cause unknown; the final safety changes need testing.
+- 16-bit Workbench slow in earlier implementation: ARGB8888-only
+  composite fallback and unaligned BlitNMC were identified as bottlenecks.
+
+IMPLEMENTATION / LIMITS
+- NI memory initialization derives tiling from MC register geometry;
+  preserves firmware FB placement, validates MC timing/PowerPlay and
+  firmware. 1 GiB GART uses 4 KiB pages and 2 MiB page table in private
+  VRAM. Context 0 only; contexts 1–7 and full Mesa integration not proven.
+- Cayman rendering uses VLIW4, not GCN. DMA fastpaths retained. Existing
+  native raster/ROP path uses raw formats, direct targets and staged
+  overlap; native 8/16-bit views extend odd X/width cases. New raw tests
+  check all 16 ROPs, 17-pixel width, independent strides and byte guards.
+- Packed RGB565/RGB555 (including PC/LE/BGR bitmap variants) paths are
+  gated by per-pair/variant self-tests (up to 108). Eligible unscaled
+  VRAM Src/SrcOver, ARGB->packed, packed->ARGB with IgnoreDestAlpha or
+  visible target, and same packed format. RGB-only write mask; packed
+  sources opaque. Suitable VRAM masks use existing two-texture shader.
+  Point sampling, unit alpha, compatible mask/source X; no arbitrary
+  scaling, cross-packed pairs, solid/vertex, destination mask, color
+  modulation or RAM textures in this new path. One 5-bit quantization
+  step allowed by packed test; not bit-exact API proof. No new 15-bit or
+  PC-endian scanout modes. Old aligned paths and fallbacks retained.
+- Fast mask shader fuses source-alpha replacement and premultiplication
+  into blend; compatible aligned VRAM inputs can avoid intermediate
+  surfaces. RAM inputs use verified GART+CP row gather to private VRAM,
+  not direct GART texture sampling. Complex/clamped/filtered cases may
+  fall back. Vertex path uses restricted affine STW0 triangle lists,
+  up to eight triangles per draw, compatible ARGB8888 layout; no arbitrary
+  perspective or vertex mask path. Destination-alpha cases use staging.
+- Keep Maximum/Minimum on software when API semantics disagree; other
+  operators can differ from graphics.library by several channel LSBs.
+- The shared RadeonInfo block is now ABI version 7; version 6 and earlier
+  read-only layouts remain recognized. Only display_request/display_result
+  are writable by the GUI; the chip-side DPM monitor task performs all KMS and
+  MMIO work. The monitor selector preserves the active Workbench resolution.
+- RM API version 1 (Cayman chipset 61) and shared info-block ABI remain
+  independent of release number. Some RM methods are incomplete; SI Mesa
+  uses radeonsi while Cayman requires a separate Gallium r600 port.
+- Confirm GPU completion before bitmap/RM/GART release or fallback;
+  retain memory on uncertain completion, check pending DMA as well as CP,
+  validate allocation spans, overlap, pitch and rectangle bounds, and do
+  not replay partially committed non-idempotent operations. RAM allocation
+  size/caller lifetime cannot always be inferred. No guarantee of recovery
+  from GPU hangs. DPM explicit transitions synchronize outstanding work.
+- SetGC depth and SetPanning surface format kept separate; defer invalid
+  or undersized scanout and disable graphics plane until valid. Not a
+  complete atomic modesetting implementation.
+- Cayman single-output modesetting disables only confirmed stale routes;
+  protects active PHY/FE and ambiguous routes. HDMI display-side DCE5
+  direct codec/DTO/ACR/AFMT packet config is diagnostics/readback only;
+  no HDA playback or AHI device. HDA reset timeout remains unresolved.
+- GPU busy sampling filters invalid MMIO reads and reports CP pointer
+  movement separately from occupancy. Fast bursts can be missed; exact
+  hardware busy counters still open. No invented live fan values.
+- SI and CIK paths retained, not newly hardware-regression-tested here.
+  CIK basic display only. Barts/Turks/Caicos do not inherit Cayman 3D.
+
+BUILD / TARGET TEST
+Use only one appropriate module in a separate Kicklayout boot entry.
+For Cayman use MODULE Kickstart/radeon_ni.chip. Keep old driver as rollback.
+  make -f Makefile.radeon chip-ni BUILD=build/064
+  make -f Makefile.radeon info
+  SetEnv SAVE radeon.chip/dpm_level high
+Test 16-bit Workbench, switch back to 32-bit, GfxBench2D, SysMon 2D then
+open a drawer. Capture DumpDebugBuffer and radeon_probe --all output.
+Check startup mask/pixel PASS lines and nonzero corresponding draw counters.
+Raw modes 6 means both raw 8/16-bit test modes enabled. A failed test
+must not advertise its mode. Keep IRQ polling for stability baseline.
+
+Independent diagnostic builds (use a fresh BUILD directory for each):
+  make -f Makefile.radeon chip-ni BUILD=build/064-nomask CAYMAN_MASK_SHADER=0
+  make -f Makefile.radeon chip-ni BUILD=build/064-nopixel CAYMAN_PIXEL_SHADER=0
+  make -f Makefile.radeon chip-ni BUILD=build/064-diag CAYMAN_SAFE_SYNC=1 CAYMAN_MEM_TRACE=1
+The last enables synchronous CP diagnosis and verbose allocation/free trace;
+not a normal benchmark configuration. Capture last alloc/free, bounds and DSI.
+Only after stable polling tests:
+  make -f Makefile.radeon chip-ni BUILD=build/064-irq1 CAYMAN_IRQ_MODE=1
+  make -f Makefile.radeon chip-ni BUILD=build/064-irq2 CAYMAN_IRQ_MODE=2
+Mode 0 default: no Cayman hardware IRQ delivery. Mode 1 attaches private
+server, tests IH for two VBlanks, then detaches (no Cause). Mode 2 enables
+experimental full P96 delivery; check VBlank/Cause counters, overflow and
+badptr (both should remain zero). Do not use for normal stability baseline.
+
+VALIDATION
+Host syntax and logic tests (ATOM=0/1), NI/SI/CIK family tests and
+Cayman ROM fixture check passed. Host tests
+are not AmigaOS PPC compilation or real GPU verification; negative mock
+cases intentionally exercise failures. Final target binaries and hardware
+validation are not provided here. Retain the prior source and boot entry.

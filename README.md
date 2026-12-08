@@ -1,104 +1,148 @@
-# radeon.chip
+# radeon.chip — 0.64
 
 A free Picasso96 chip driver for ATI/AMD Radeon graphics cards on
-AmigaOS 4.1 PPC, written from scratch.
+AmigaOS 4.1 PPC (big endian), written from scratch.
 
 **Experimental. Use at your own risk; there is no liability for damaged
-hardware.** So far it has only been tested with an R9 270X (Pitcairn) in
-QEMU (AmigaOne machine) with the card passed through via vfio. Reports
-from other cards and from real hardware (X5000, A1222, Sam460,
-Pegasos2, ...) are very welcome.
+hardware.** Hardware tests have been performed on Radeon R9 270X (Pitcairn)
+and HD 6950 (Cayman) in QEMU (AmigaOne) with VFIO passthrough. Other cards
+and real AmigaOS hardware are not confirmed by these tests.
 
-The hardware side follows the Linux radeon driver: the AtomBIOS
-interpreter, register definitions, the 3D engine start-up and the power
-management come from the Linux kernel, mostly unchanged. The GPU
-microcode comes from linux-firmware.
+Version **0.64** consolidates all development since 0.63, including the
+FAST-reboot fresh-initialization path (Warm Reboot confirmed five times in a
+row on the HD 6950 in QEMU; SI and CIK not yet tested). See
+[CHANGELOG.md](CHANGELOG.md), [warm-reboot notes](docs/0.64-warm-reboot.txt)
+and [technical status](docs/0.64-status.txt) for hardware evidence.
+
+The hardware implementation follows the Linux Radeon driver and AMD firmware.
+The project reuses its own SI drawing and synchronization infrastructure where
+applicable. RadeonHD 3.7 recovery/disassembly and measured behavior are only
+supplementary AmigaOS references, not original source or a correctness oracle.
+No proprietary implementation is incorporated.
+
+## Driver modules and supported graphics cards
+
+One shared source tree, three family-specific Kickstart modules. Select by
+**GPU chip**, not just the marketed series name: AMD reused model names and
+sold rebadged chips across multiple series. The PCI-ID table and family mapping
+in `src/radeon/radeon_ids.c` and `src/radeon/radeon_pci.c` determine selection.
+
+| Module | GPU family / chip | Example graphics cards | Current support |
+|---|---|---|---|
+| `radeon_ni.chip` | Northern Islands / Cayman | HD 6950, HD 6970; HD 6990 (dual GPU, multi-GPU not supported) | Native VLIW4 2D/compositing, DMA, GART, RM and DPM; HD 6950 hardware-tested during development |
+| `radeon_ni.chip` | Northern Islands / Barts, Turks, Caicos | HD 6790/6850/6870, HD 6570/6670, HD 6450 | Basic display; Cayman acceleration does not imply support on these chips; untested |
+| `radeon_si.chip` | Southern Islands / Tahiti | HD 7950/7970, R9 280/280X | SI acceleration, GART, DPM, Mesa RM; untested on these models |
+| `radeon_si.chip` | Southern Islands / Pitcairn | HD 7850/7870, R7 265, R9 270/270X | SI acceleration, GART, DPM, Mesa; R9 270X tested |
+| `radeon_si.chip` | Southern Islands / Cape Verde | HD 7750/7770, R7 250X | SI acceleration, GART, DPM, Mesa RM; untested |
+| `radeon_si.chip` | Southern Islands / Oland | R7 240/250 (Oland variants) | SI acceleration, GART, DPM, Mesa RM; untested |
+| `radeon_si.chip` | Southern Islands / Hainan | Hainan-based mobile variants | Family recognized; no display controller (CRTC), no confirmed Workbench support |
+| `radeon_cik.chip` | Sea Islands / Bonaire | HD 7790, R7 260/260X | Basic display only; no native CIK CP, GART acceleration or DPM; untested |
+| `radeon_cik.chip` | Sea Islands / Hawaii | R9 290/290X | Basic display only; no native CIK CP, GART acceleration or DPM; untested |
+| `radeon.chip` (optional ALL build) | Evergreen / Cedar, Redwood, Juniper, Cypress, Hemlock | HD 5450/5550/5570/5670/5750/5770/5830/5850/5870/5970 | Basic display path, untested; includes the three families above as well |
+
+Older discrete X1000, HD 2000–4000 chips can be detected by the ALL build,
+but working display is not confirmed. Tonga, Fiji, Polaris, Vega, Navi and
+newer GPUs are not supported. Integrated/APU GPUs are not supported.
+The driver uses one supported PCI display controller and one active display
+output at a time; it initially selects the first connector with a valid EDID.
+RadeonInfo can rescan and request a guarded single-output switch when the
+current Workbench resolution is supported by the target monitor. No CrossFire
+or multi-GPU support. A model listed here is not a guarantee of working hardware.
 
 ## Features
 
-- Workbench, palette, and screen modes read from the monitor's EDID
-- Hardware mouse pointer (HD 5000 and newer)
-- Southern Islands cards (HD 7000 / R7 / R9 200):
-  - 2D acceleration and compositing on the GPU (all 15 Porter-Duff
-    operators, alpha masks, scaling, SDL2 vertex arrays)
-  - 1 GB GART (the GPU can access main memory)
-  - 3D through kas1e's mesa.library (via RadeonHD_RM.resource);
-    tested with yquake2, yquake2 Remaster and MACE
-  - dynamic power management like Linux (since 0.60): the card's SMC
-    sets clocks and fan by load and temperature, with a performance
-    level setting (auto / low / high, default high)
-- **RadeonInfo**: a window showing card, VBIOS, clocks, voltages,
-  power levels, temperature, fan, load, memory and screen mode
-- **radeon_probe**: a test and report tool; it also runs read-only
-  under the original RadeonHD driver
+- Workbench, monitor EDID modes, palette, hardware mouse pointer (classic
+  3-colour and AISS truecolour pointers), polling VBlank and single-output
+  display handling on supported display families.
+- Hang detection as in Linux on all families: the 3D and DMA engines count
+  as hung only after 10 s without progress, so slow work at low DPM clocks
+  no longer causes false GPU resets.
+- **Northern Islands (Cayman):** native DMA and VLIW4 raster/ROP, template,
+  pattern, compositing (including fast two-texture SrcOver masks), restricted
+  affine vertex arrays and destination-alpha operations; optional native
+  8-/16-bit raster and packed RGB composite paths gated by hardware self-tests.
+  GART (1 GiB, VM context 0), native IBs, RM and invisible VRAM transfers;
+  NI DPM with live SCLK/MCLK diagnostics. No working Cayman OpenGL backend
+  is supplied: Mesa Gallium r600 and AmigaOS winsys integration are required.
+- **Southern Islands:** existing GCN 2D/compositing, 1 GiB GART, RM for
+  compatible mesa.library, DPM and IRQ paths retained. Earlier Mesa tests
+  include yquake2, yquake2 Remaster and MACE on SI.
+- **RadeonInfo** and **radeon_probe**: shared tools for all module builds,
+  including read-only diagnostics under another active driver. RadeonInfo
+  provides Warm Reboot (`Reboot FAST SYNC`) with reset preparation and fresh OS-object acquisition,
+  full Cold Reboot (`Reboot SYNC`), connector/EDID inventory, rescan and
+  compact manual single-output controls through the chip driver's DPM task.
+- DCE5 HDMI display-side configuration; no HDMI PCM playback, AHI driver,
+  video decoding or new Warp3D driver included.
 
-Not yet: HDMI audio, video decoding.
-
-## Supported cards
-
-Level 1 = picture: Workbench, screen modes, palette, mouse pointer
-(drawing is done by the CPU).
-Level 2 = additionally GPU acceleration, compositing, GART, Mesa and
-power management.
-
-| Family | Cards | Level | Tested |
-|---|---|---|---|
-| Pitcairn | HD 7850, 7870, R7 265, R9 270/270X | 1 + 2 | R9 270X |
-| Cape Verde | HD 7750, 7770, R7 250X | 1 + 2 | no |
-| Tahiti | HD 7950, 7970, R9 280/280X | 1 + 2 | no |
-| Oland | R7 240, R7 250 | 1 + 2 | no |
-| Evergreen | HD 5000 series | 1 | no |
-| Northern Islands | HD 6000 series | 1 | no |
-| Sea Islands | HD 7790, R7 260/260X (Bonaire), R9 290/290X (Hawaii) | 1 | no |
-
-Detected, but no picture yet: X1000 series, HD 2000 to HD 4000.
-
-Not supported: R9 285/380 (Tonga), R9 Fury, RX 400/500 (Polaris), Vega,
-RX 5000 and newer.
+Not all operations or pixel formats are hardware accelerated. Cayman full
+VBlank delivery, precise GPU occupancy, live fan PWM/RPM, all packed-format
+paths and the SysMon stability fix still need target validation.
 
 ## Installation
 
-Your current driver stays installed; radeon.chip is added as a second
-entry in the Kickstart boot menu.
+Keep your existing driver and boot entry as a fallback.
 
-1. Copy `radeon.chip` to `SYS:Kickstart/`.
-2. Open `SYS:Kickstart/Kicklayout` in a text editor. Copy your existing
-   section (from `LABEL` up to the next `LABEL` or the end of the file)
-   and append the copy at the end.
-3. In the copy, rename the label (for example `LABEL Radeon-Test`) and
-   replace `MODULE Kickstart/RadeonHD.chip` with
-   `MODULE Kickstart/radeon.chip`.
-4. Reboot and choose "Radeon-Test" in the boot menu.
+1. Copy the appropriate `.chip` file(s) to `SYS:Kickstart/` under their
+   **original names**. Never rename a family module to `radeon.chip` or
+   `RadeonHD.chip`.
+2. Copy your existing `SYS:Kickstart/Kicklayout` section (from `LABEL` to
+   the next `LABEL` or end of file). Give the copy a new label such as
+   `Radeon-Test`.
+3. In the new section replace the `RadeonHD.chip` MODULE line with exactly
+   **one** of the following, matching your GPU:
 
-To go back, simply boot the first entry.
+   | GPU family | Kicklayout line |
+   |---|---|
+   | NI / HD 6950 | `MODULE Kickstart/radeon_ni.chip` |
+   | SI / R9 270X | `MODULE Kickstart/radeon_si.chip` |
+   | CIK / R9 290 | `MODULE Kickstart/radeon_cik.chip` |
+   | Evergreen / optional universal build | `MODULE Kickstart/radeon.chip` |
 
-On the first start the Workbench opens in 640x480, because the saved
-screen mode belongs to RadeonHD.chip. In Prefs/ScreenMode choose a
-"Radeon:" mode with 32 bit and press **Use**, not Save (Save would also
-change the start with RadeonHD.chip).
+   All family files may remain on disk, but do not activate all of them
+   in one boot entry. Although only the matching resident claims the GPU,
+   the SLB loads every listed module before that selection. A combined
+   module configuration failed during hardware testing; the exact size
+   limit is unknown. Do not mix releases or activate ALL alongside a
+   specialised module in the same boot entry.
+4. Reboot and select `Radeon-Test`. The original entry remains available.
 
-Copy `RadeonInfo` and `radeon_probe` anywhere you like, for example to
-`SYS:Utilities/` and `C:`.
+The saved RadeonHD screen mode may not match the new driver. If Workbench
+starts at 640x480, choose a `Radeon:` mode in Prefs/ScreenMode and press
+**Use**, not Save, while testing. Copy the matching `RadeonInfo` and
+`radeon_probe` to `SYS:Utilities/` and `C:` or another suitable location.
 
 ### Performance level
 
-On Southern Islands cards the performance level can be changed in
-RadeonInfo ("Clocks & voltages", "Performance level"). The change takes
-effect immediately; "Save" stores it in
-`ENVARC:radeon.chip/dpm_level`, which the driver reads after every
-boot. Without RadeonInfo:
+SI and Cayman use the common setting `ENVARC:radeon.chip/dpm_level`.
+Select High / Auto / Low in RadeonInfo or use the shell:
 
 ```
-SetEnv SAVE radeon.chip/dpm_level auto
+SetEnv SAVE radeon.chip/dpm_level high
 ```
 
-- `high` (default): the card stays at its highest level
-  (R9 270X: 1070 MHz engine, 1400 MHz memory). Fan and thermal
-  protection are still controlled by the SMC.
-- `auto`: the SMC chooses the level by load. Under AmigaOS the GPU is
-  often only 10-25 % busy even in games, so the card stays at low clocks
-  and the system feels slower.
-- `low`: always the lowest level.
+`high` is the default and recommended benchmark baseline; `auto` allows
+firmware-controlled clock transitions and `low` forces the lowest level.
+For Cayman all three DPM levels were observed during development. Actual
+fan PWM/RPM and effective thermal throttling have not been verified; BIOS
+fan data is nominal and table voltages are not physical measurements.
+See the [technical status](docs/0.64-status.txt) for diagnostic switches.
+
+## Family-specific builds
+
+| Command (`make -f Makefile.radeon`) | Output in `build/radeon/` |
+|---|---|
+| `chip-ni` or `chip GPU=NI` | `radeon_ni.chip` |
+| `chip-si` or `chip GPU=SI` | `radeon_si.chip` |
+| `chip-cik` or `chip GPU=CIK` | `radeon_cik.chip` |
+| `chip GPU=ALL` | `radeon.chip` (optional universal module) |
+| `chip-families` or `chip` | All three specialised modules |
+| `info` / `all ATOM=1` | `RadeonInfo` / `radeon_probe` |
+
+The Docker script builds the three specialised modules and universal tools
+by default. To build just one module and the tools, use
+`./radeon_probe_os4_build.sh atom NI` (or `SI`, `CIK`, `ALL`). Use a clean
+build or a fresh `BUILD` directory when changing diagnostic flags.
 
 ## Reporting problems
 
@@ -127,13 +171,12 @@ The build runs in the Docker image `walkero/amigagccondocker:os4-gcc11`.
 From the top directory:
 
 ```
-./radeon_probe_os4_build.sh          # radeon.chip, RadeonInfo, radeon_probe
+./radeon_probe_os4_build.sh          # three family chips, RadeonInfo, radeon_probe
 ./radeon_probe_os4_build.sh noatom   # radeon_probe without atom.c (read-only)
 ./radeon_probe_os4_build.sh clean    # remove build/ and dist/
 ```
 
-The results are placed in `dist/`. The build must compile without
-warnings.
+The results are placed in `dist/`. Use the matching module and tools from the same release.
 
 The Linux power management code in `src/radeon/dpm/lx_*.c` is generated
 from the Linux sources by `tools/dpm/gen_dpm_linux.py`; see
@@ -143,8 +186,8 @@ from the Linux sources by `tools/dpm/gen_dpm_linux.py`; see
 
 | Directory | Content |
 |---|---|
-| `src/rchip/` | the chip driver: Picasso96 BoardInfo hooks, init, modes, acceleration, power management glue, info block |
-| `src/radeon/` | hardware layer: probe, AtomBIOS glue, display, SI 3D engine, GART, ported Linux code |
+| `src/rchip/` | the chip driver: Picasso96 BoardInfo hooks, init, modes, acceleration, power management glue, info block and RadeonInfo display-request handling in the existing DPM monitor task |
+| `src/radeon/` | hardware layer: probe, AtomBIOS glue, display, SI/Cayman graphics engines, GART, ported Linux code |
 | `src/radeon/dpm/` | Linux power management code, generated (see above) |
 | `src/tools/` | radeon_probe and RadeonInfo |
 | `include/` | headers of the driver and the hardware layer |
@@ -152,7 +195,7 @@ from the Linux sources by `tools/dpm/gen_dpm_linux.py`; see
 | `third_party/radeon/` | Linux radeon register and state headers, unchanged |
 | `firmware/radeon/` | GPU microcode from linux-firmware, unchanged |
 | `tools/` | DPM code generator, host checks, shader sources |
-| `docs/` | design notes and version history (`docs/RADEON_PORT.md`, German) |
+| `docs/` | technical notes and historical versions (`docs/RADEON_PORT.md`, German) |
 
 ## Licence
 

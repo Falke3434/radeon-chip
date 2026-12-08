@@ -38,6 +38,16 @@ static void row_op(UBYTE *d, const UBYTE *s, uint32 n, UBYTE rop, UBYTE mask)
     uint32 m32 = (uint32)mask * 0x01010101u;
     BOOL rd = mask != 0xFF || rop_reads_dst(rop);
 
+    if ((((uint32)d | (uint32)s | n) & 3) && !(((uint32)d | (uint32)s | n) & 1)) {
+        uint16 *d16=(uint16 *)d;
+        const uint16 *s16=(const uint16 *)s;
+        uint32 m16=(uint32)mask*0x0101u;
+        for(uint32 k=0;k<n/2;k++) {
+            uint32 i=back?n/2-1-k:k,sv=s16?s16[i]:0,dv=rd?d16[i]:0;
+            d16[i]=(uint16)((rop32(rop,sv,dv)&m16)|(dv&~m16));
+        }
+        return;
+    }
     if (((uint32)d | (uint32)s | n) & 3) {
         for (uint32 k = 0; k < n; k++) {
             uint32 i = back ? n - 1 - k : k;
@@ -118,6 +128,9 @@ void rchip_cpu_blit(struct RenderInfoChip *src, struct RenderInfoChip *dst,
         sb = (const UBYTE *)src->Memory + (uint32)y * sp + (uint32)x * bpp;
         /* same bitmap, destination below the source: bottom-up */
         up = src->Memory == dst->Memory && dy > y;
+        if(sp==dp && (uint64)(uint32)sb < (uint64)(uint32)db+(uint64)(h-1)*dp+rb &&
+           (uint64)(uint32)db < (uint64)(uint32)sb+(uint64)(h-1)*sp+rb)
+            up=(uint32)db>(uint32)sb;
     }
     for (uint32 k = 0; k < h; k++) {
         uint32 r = up ? h - 1 - k : k;

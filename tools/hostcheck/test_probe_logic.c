@@ -23,11 +23,18 @@
 #include <sys/mman.h>
 #include "radeon/radeon_hw.h"
 #include "radeon/radeon_golden.h"
+#include "radeon/radeon_build_family.h"
+#include "radeon/radeon_module.h"
+#include "radeon/radeon_ni_pm4.h"
+#include "radeon/radeon_cayman_tiling.h"
+#include "radeon/radeon_cayman_blend.h"
+#include <assert.h>
+#include "rchip/rchip_info.h"
 
 /* ---- fake PCI device for radeon_pci_open() --------------------------- */
 static uint32 fpci_cfg[64];             /* config space as dwords          */
 static BOOL   fpci_lock_ok;             /* FALSE: another driver holds it  */
-static int    fpci_cfg_writes, fpci_unlocks;
+static int    fpci_cfg_writes, fpci_unlocks, fpci_locks;
 static struct PCIResourceRange fpci_bars[6];
 
 static uint32 fpci_rl(uint32 off) { return fpci_cfg[off / 4]; }
@@ -40,17 +47,19 @@ static void   fpci_ww(uint32 off, uint16 v)
     uint32 sh = (off & 2) * 8;
     fpci_cfg[off / 4] = (fpci_cfg[off / 4] & ~(0xFFFFu << sh)) | ((uint32)v << sh);
 }
-static BOOL   fpci_lock(uint32 mode) { (void)mode; return fpci_lock_ok; }
+static BOOL   fpci_lock(uint32 mode) { (void)mode; fpci_locks++; return fpci_lock_ok; }
 static void   fpci_unlock(void) { fpci_unlocks++; }
 static struct PCIResourceRange *fpci_getrr(uint32 i)
 { return (i < 6 && fpci_bars[i].Size) ? &fpci_bars[i] : NULL; }
 static void   fpci_freerr(struct PCIResourceRange *r) { (void)r; }
+static void   fpci_getaddr(uint8 *b, uint8 *d, uint8 *f) { *b = 0; *d = 1; *f = 0; }
+static void   fpci_free(struct PCIDevice *d) { (void)d; }
 static struct PCIDevice fpci_dev = {
     fpci_rl, fpci_rw, fpci_rb, fpci_wl, fpci_ww, fpci_lock, fpci_unlock,
-    fpci_getrr, fpci_freerr
+    fpci_getrr, fpci_freerr, fpci_getaddr
 };
 static struct PCIDevice *fpci_find(uint32 tag1, ...) { (void)tag1; return &fpci_dev; }
-static struct PCIIFace fpci_iface = { fpci_find };
+static struct PCIIFace fpci_iface = { fpci_find, fpci_free };
 static struct Library  fake_lib;
 static struct Library *fake_openlib(const char *n, uint32 v) { (void)n; (void)v; return &fake_lib; }
 static void fake_closelib(struct Library *l) { (void)l; }
@@ -75,11 +84,16 @@ static void fpci_setup(BOOL lock_ok, BOOL mem_on)
     fpci_bars[2] = (struct PCIResourceRange){ 0xD0000000u, 0xD0000000u, 0x00040000u, PCI_RANGE_MEMORY };
     fpci_bars[4] = (struct PCIResourceRange){ 0x00001000u, 0x00001000u, 0x00000100u, PCI_RANGE_IO };
     fpci_lock_ok = lock_ok;
-    fpci_cfg_writes = fpci_unlocks = 0;
+    fpci_cfg_writes = fpci_unlocks = fpci_locks = 0;
 }
 
 static APTR fake_alloc(uint32 size, ...) { return calloc(1, size); }
 static void fake_free(APTR p) { free(p); }
+static struct RChipInfo *fake_info;
+static APTR fake_find_named(const char *space, const char *name)
+{
+    return !strcmp(space, RCHIP_INFO_SPACE) && !strcmp(name, RCHIP_INFO_NAME) ? fake_info : NULL;
+}
 static struct ExecIFace fake_exec;
 struct ExecIFace *IExec = &fake_exec;     /* normally from -lauto */
 
@@ -165,6 +179,32 @@ static void make_atom_rom(uint8 *rom, uint32 size)
 
 int main(void)
 {
+    {
+        uint32 pkt[5]={0};
+        assert(radeon_ni_mem_write_pair(pkt,0xf842100000ULL,0x12345678,0x11223344));
+        assert(pkt[0]==0xc0033d00u && pkt[1]==0x42100000u && pkt[2]==0xf8u && pkt[3]==0x12345678u && pkt[4]==0x11223344u);
+        assert(!radeon_ni_mem_write_pair(pkt,0xf842100004ULL,1,2));
+        assert(!radeon_ni_mem_write_pair(pkt,1ULL<<40,1,2));
+        assert(radeon_ni_mem_write_pair(pkt,(1ULL<<40)-8,1,2) && pkt[2]==255);
+        puts("NI native MEM_WRITE packet encoding PASS");
+    }
+    {
+        uint32 base,len,word; float local;
+        assert(radeon_cayman_tile_axis(0,0.5f,512,512,1024,&base,&len,&local));
+        assert(base==255 && len==259 && local==1.0f);
+        assert(radeon_cayman_tile_axis(0,2.0f,256,256,1024,&base,&len,&local));
+        assert(base==511 && len==513 && local==1.0f);
+        assert(radeon_cayman_tile_axis(0,1.0f,1023,1,1024,&base,&len,&local));
+        assert(base==1022 && len==2 && local==1.0f);
+        assert(!radeon_cayman_tile_axis(0,1.0f,1024,1,1024,&base,&len,&local));
+        assert(!radeon_cayman_tile_axis(0,0,0,1,1024,&base,&len,&local));
+        assert(radeon_ni_pd_fused_blend(3,FALSE,&word) && word==RADEON_NI_BLEND_WORD(4,5,0,1,5,0));
+        assert(!radeon_ni_pd_fused_blend(4,FALSE,&word));
+        assert(radeon_ni_pd_fused_blend(5,TRUE,&word) && word==RADEON_NI_PREMULT_BLEND);
+        assert(!radeon_ni_pd_fused_blend(13,FALSE,&word));
+        puts("NI tile crop / fused blend encoding PASS");
+    }
+    fake_exec.FindNamedMemory = fake_find_named;
     fake_exec.AllocVecTags = fake_alloc;
     fake_exec.FreeVec      = fake_free;
     fake_exec.OpenLibrary  = fake_openlib;
@@ -173,6 +213,106 @@ int main(void)
     fake_exec.DropInterface = fake_dropif;
     g_radeon_iexec = IExec;
     g_radeon_log_stdout = TRUE;
+
+    /* The exact predicate used by all three unique board residents. */
+    {
+        static const enum RadeonFamily families[] = { RADEON_FAMILY_NI, RADEON_FAMILY_SI,
+            RADEON_FAMILY_CIK, RADEON_FAMILY_R700, RADEON_FAMILY_UNKNOWN };
+        static const char *names[] = { "radeon_ni.chip", "radeon_si.chip", "radeon_cik.chip", NULL, NULL };
+        for (unsigned j = 0; j < sizeof(families)/sizeof(families[0]); ++j) {
+            const char *name = radeon_family_module(families[j]);
+            CHECK((!name && !names[j]) || (name && names[j] && !strcmp(name,names[j])));
+            for (unsigned present = 0; present < 2; ++present) {
+#ifdef RADEON_BUILD_NI
+                BOOL expected = j == 0;
+#elif defined(RADEON_BUILD_SI)
+                BOOL expected = j == 1;
+#elif defined(RADEON_BUILD_CIK)
+                BOOL expected = j == 2;
+#else
+                BOOL expected = j != 4 && !present;
+#endif
+                CHECK(radeon_module_claims(families[j], present) == expected);
+            }
+        }
+        struct RChipInfo info = {0};
+        struct RadeonState ps = {0};
+        info.magic = RCHIP_INFO_MAGIC; info.version = RCHIP_INFO_VERSION; info.size = sizeof(info);
+        strcpy(info.module, RAD_BUILD_MODULE); info.vendor = 0x1002; info.device = 0x6719; info.dev = 1;
+        fake_info = &info; ps.IExec = IExec; ps.pci = &fpci_dev; ps.shared = TRUE;
+        ps.vendor = info.vendor; ps.device = info.device;
+        CHECK(rchip_info_valid(&info)); CHECK(!strcmp(rchip_info_module(&info), RAD_BUILD_MODULE));
+        CHECK(radeon_probe_driver_info(&ps) == &info);
+        ps.shared = FALSE; CHECK(!radeon_probe_driver_info(&ps)); ps.shared = TRUE;
+        info.dev = 2; CHECK(!radeon_probe_driver_info(&ps)); info.dev = 1;
+        info.device = 0x6613; CHECK(!radeon_probe_driver_info(&ps)); info.device = 0x6719;
+        info.size--; CHECK(!radeon_probe_driver_info(&ps)); info.size++;
+        info.module[31] = 'x'; CHECK(!rchip_info_valid(&info)); info.module[31] = 0;
+        info.ni_mpll_count=2;
+        info.ni_mpll[0]=(struct radeon_ni_mpll_entry){150000,0x80000018,0,0x80000018,0};
+        info.ni_mpll[1]=(struct radeon_ni_mpll_entry){1250000,0x89d20032,0x20000000,0x89d20032,0x20000000};
+        CHECK(rchip_info_ni_mclk(&info,0x89d20032,0x20000000,0x89d20032,0x20000000)==1250000);
+        CHECK(rchip_info_ni_mclk(&info,0x80000018,0,0x80000018,0)==150000);
+        CHECK(!rchip_info_ni_mclk(&info,0x89d20032,0x20000000,0x89d20033,0x20000000));
+        CHECK(!rchip_info_ni_mclk(&info,0xc9d20032,0x20000000,0x89d20032,0x20000000));
+        CHECK(!rchip_info_ni_mclk(&info,0x89d20032,0x20080000,0x89d20032,0x20000000));
+        info.ni_mpll[0]=info.ni_mpll[1]; info.ni_mpll[0].khz=1200000;
+        CHECK(!rchip_info_ni_mclk(&info,0x89d20032,0x20000000,0x89d20032,0x20000000));
+        /* Actual CAYMAN high PLL snapshot: DQ bypassed, AD active. */
+        info.ni_mpll_ref_khz=100000; info.ni_mpll_count=1;
+        info.ni_mpll[0]=(struct radeon_ni_mpll_entry){1250000,0x89d20032,0x0304ffff,0x89d20032,0x030cffff};
+        CHECK(radeon_ni_mpll_calculate(info.ni_mpll,1,100000,0x89d20032,0x0304ffff,0x89d20032,0x030cffff)==1250000);
+        CHECK(rchip_info_ni_mclk(&info,0x89d20032,0x0304ffff,0x89d20032,0x030cffff)==1250000);
+        /* A different live CLKF produces a different calculated clock,
+         * not the profile's stored number. No hardware writes. */
+        CHECK(radeon_ni_mpll_calculate(info.ni_mpll,1,100000,0x89d20030,0x0304ffff,0x89d20030,0x030cffff)==1200000);
+        CHECK(!radeon_ni_mpll_calculate(info.ni_mpll,1,100000,0xc9d20032,0x0304ffff,0x89d20032,0x030cffff));
+        CHECK(!radeon_ni_mpll_calculate(info.ni_mpll,1,100000,0x89d20032,0x030cffff,0x89d20032,0x030cffff));
+        CHECK(!radeon_ni_mpll_calculate(info.ni_mpll,1,100000,0x89d20032,0x0304ffff,0x89d20031,0x0304ffff));
+        CHECK(rchip_info_has_display_api(&info));
+        info.version=6; info.size=offsetof(struct RChipInfo,display_count);
+        CHECK(rchip_info_valid(&info)); CHECK(!rchip_info_has_display_api(&info));
+        info.version=7; info.size=offsetof(struct RChipInfo,display_count);
+        CHECK(!rchip_info_valid(&info));
+        info.version=7; info.size=sizeof(info);
+        CHECK(rchip_info_has_display_api(&info));
+        info.version=4; info.size=offsetof(struct RChipInfo,ni_mpll_ref_khz);
+        CHECK(rchip_info_valid(&info)); CHECK(!rchip_info_ni_mclk(&info,0x89d20032,0x20000000,0x89d20032,0x20000000));
+        info.version = 3; info.size = offsetof(struct RChipInfo, module);
+        CHECK(rchip_info_valid(&info)); CHECK(!strcmp(rchip_info_module(&info), "radeon.chip"));
+        fake_info = NULL; CHECK(!radeon_probe_driver_info(&ps));
+        printf("module selection and active-driver identity (%s): %s\n", RAD_BUILD_NAME, fails ? "FAILED" : "PASS");
+    }
+
+#if defined(RADEON_BUILD_NI) || defined(RADEON_BUILD_SI) || defined(RADEON_BUILD_CIK)
+    {
+        static const uint16 ids[] = {0x6719, 0x6613, 0x665c, 0x9501, 0xffff};
+        unsigned wanted =
+#if defined(RADEON_BUILD_NI)
+            0;
+#elif defined(RADEON_BUILD_SI)
+            1;
+#else
+            2;
+#endif
+        for (unsigned j=0; j<sizeof(ids)/sizeof(ids[0]); j++) {
+            struct RadeonState ps;
+            fpci_setup(TRUE, FALSE);
+            fpci_cfg[0] = ((uint32)ids[j]<<16) | 0x1002;
+            memset(&ps, 0, sizeof ps); ps.IExec=IExec;
+            BOOL ok=radeon_pci_attach(&ps, &fpci_dev);
+            CHECK(ok == (j == wanted));
+            if (j != wanted) {
+                CHECK(fpci_locks == 0 && fpci_cfg_writes == 0 && fpci_unlocks == 0);
+            } else {
+                CHECK(fpci_locks == 1 && ps.pci_locked);
+                radeon_pci_close(&ps);
+            }
+        }
+        printf("family %s: %s\n", RAD_BUILD_NAME, fails?"FAILED":"PASS");
+        return fails != 0;
+    }
+#endif
 
     /* ---- BIOS validation */
     uint8 rom[512];
@@ -513,6 +653,32 @@ int main(void)
         put32(regs, 0x5ef0, 0xA5A5A5A5u);
         radeon_golden_apply_gfx(&g);
         CHECK(get32(regs, 0x5ef0) == 0xA5A5A5A5u);
+
+        /* Cayman: ordered NI tables, masked writes and shared-mode protection. */
+        g.chip = CHIP_CAYMAN; g.family = RADEON_FAMILY_NI;
+        put32(regs, 0x5eb4, 0x12345678u);
+        put32(regs, 0xc78, 0x12345600u);
+        put32(regs, 0x3e60, 0xffffffffu);
+        put32(regs, 0x98f8, 0x12011013u);
+        put32(regs, 0x2f48, 0x12011013u);
+        put32(regs, 0x0bd4, 0x10011013u);
+        put32(regs, 0xd0b8, 0x12011013u);
+        put32(regs, 0x98fc, 0x76543210u);
+        g.shared = TRUE;
+        CHECK(radeon_golden_apply_all(&g) == 38);
+        CHECK(get32(regs, 0x5eb4) == 0x12345678u);
+        g.shared = FALSE;
+        CHECK(radeon_golden_apply_all(&g) == 38);
+        CHECK(get32(regs, 0x5eb4) == 2);
+        CHECK(get32(regs, 0xc78) == 0x12345680u);
+        CHECK(get32(regs, 0x3e60) == 0);
+        CHECK(get32(regs, 0x98f8) == 0x12011013u);
+        CHECK(get32(regs, 0x2f48) == 0x12011013u);
+        CHECK(get32(regs, 0x0bd4) == 0x10011013u);
+        CHECK(get32(regs, 0xd0b8) == 0x12011013u);
+        CHECK(get32(regs, 0x98fc) == 0x76543210u);
+        CHECK(radeon_golden_apply_gfx(&g) == 0);
+        g.chip = CHIP_PITCAIRN; g.family = RADEON_FAMILY_SI;
 
         /* the reports must run on a fake register block and on all-ones */
         g.shared = TRUE;

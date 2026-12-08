@@ -1,0 +1,4 @@
+; Example: Cayman/NI. Keep all files in Kickstart; enable only the matching module.
+MODULE Kickstart/radeon_ni.chip
+;MODULE Kickstart/radeon_si.chip
+;MODULE Kickstart/radeon_cik.chip

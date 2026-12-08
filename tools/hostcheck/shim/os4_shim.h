@@ -73,9 +73,11 @@ struct PCIDevice {
     void   (*Unlock)(void);
     struct PCIResourceRange *(*GetResourceRange)(uint32 index);
     void   (*FreeResourceRange)(struct PCIResourceRange *r);
+    void   (*GetAddress)(uint8 *bus, uint8 *dev, uint8 *fun);   /* Host shim: used by radeon_pci.c */
 };
 struct PCIIFace {
     struct PCIDevice *(*FindDeviceTags)(uint32 tag1, ...);
+    void   (*FreeDevice)(struct PCIDevice *d);                      /* Host shim: used by radeon_pci.c */
 };
 
 /* MMU */
@@ -100,6 +102,7 @@ struct ExecIFace {
     void   (*DropInterface)(struct Interface *i);
     void   (*Forbid)(void);
     void   (*Permit)(void);
+    APTR   (*FindNamedMemory)(const char *space, const char *name); /* Host shim: radeon_report.c, radeon_hwprobe.c */
 };
 extern struct ExecIFace *IExec;     /* provided by -lauto on the target */
 

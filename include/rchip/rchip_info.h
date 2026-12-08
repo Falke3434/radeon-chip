@@ -5,7 +5,9 @@
  * radeon.chip fills one block at start and publishes it as Exec named
  * memory: name space "resident", name RCHIP_INFO_NAME.  A tool finds it with
  *   IExec->FindNamedMemory("resident", RCHIP_INFO_NAME)
- * and only reads it.  The block stays as long as the system runs.
+ * and reads it.  RadeonInfo writes only the documented request fields at
+ * the tail; the driver task performs all hardware actions.  The block stays
+ * as long as the system runs.
  *
  * Static part: set once (card, VBIOS, clocks and voltages as set from the
  * VBIOS, memory, features).  Live part ("live_*"): the driver updates it as
@@ -20,11 +22,21 @@
 #define RCHIP_INFO_H
 
 #include <exec/types.h>
+#include <stddef.h>
+#include "radeon/radeon_ni_mpll.h"
 
 #define RCHIP_INFO_SPACE    "resident"
 #define RCHIP_INFO_NAME     "radeon.chip.info"
 #define RCHIP_INFO_MAGIC    0x52434849UL    /* 'RCHI' */
-#define RCHIP_INFO_VERSION  3     /* 0.60: DPM block at the end; 0.60f: dpm_force_req */
+#define RCHIP_INFO_VERSION  7     /* display connector inventory/control appended */
+#define RCHIP_DISPLAY_MAX_CONNECTORS 8
+#define RCHIP_DISPLAY_REQ_REFRESH 0x00000100u
+#define RCHIP_DISPLAY_RESULT_IDLE       0u
+#define RCHIP_DISPLAY_RESULT_PENDING    1u
+#define RCHIP_DISPLAY_RESULT_OK         2u
+#define RCHIP_DISPLAY_RESULT_FAILED     3u
+#define RCHIP_DISPLAY_RESULT_NO_MODE    4u
+#define RCHIP_DISPLAY_RESULT_NO_DEVICE  5u
 
 /* features */
 #define RCHIP_F_KMS         0x0001  /* modes can be set */
@@ -137,6 +149,61 @@ struct RChipInfo {
      * 2 low, 3 high); radeon.chip's DPM monitor applies it within 0.1 s,
      * sets dpm_forced and writes 0 back. */
     volatile uint32 dpm_force_req;
+    char module[32];                /* actual Resident / library name */
+    uint32 ni_mpll_ref_khz, ni_mpll_count;
+    struct radeon_ni_mpll_entry ni_mpll[RADEON_NI_MPLL_MAX];
+    uint16 fan_min_rpm, fan_max_rpm; /* VBIOS only */
+
+    /* 0.64 RadeonInfo display control.  The driver owns the connector
+     * snapshots; a tool may only submit display_request.  Requests are
+     * consumed by the driver's control task, never executed from GUI code. */
+    volatile uint32 display_count;
+    volatile uint32 display_active;          /* connector index, 0xffffffff = unknown */
+    volatile uint32 display_generation;      /* increments after rescan or switch */
+    volatile uint32 display_control_ready;   /* worker task is running */
+    volatile uint32 display_request;/* index + 1, or RCHIP_DISPLAY_REQ_REFRESH */
+    volatile uint32 display_result; /* RCHIP_DISPLAY_RESULT_* */
+    struct RChipDisplayInfo {
+        uint16 conn_id, manufacturer, product, reserved;
+        uint32 max_clock_khz;
+        uint8 type, hpd, connected, edid_valid;
+        uint8 active, digital, is_hdmi, edid_blocks;
+        char connector[16];
+        char monitor[32];
+    } display[RCHIP_DISPLAY_MAX_CONNECTORS];
 };
+
+/* Version 3 is the old universal module. Do not read the appended field
+ * unless both version and size allow it. Version 4 is required for new names. */
+static inline int rchip_info_valid(const struct RChipInfo *in)
+{
+    if (!in || in->magic != RCHIP_INFO_MAGIC) return 0;
+    if (in->version == 3) return in->size == offsetof(struct RChipInfo, module);
+    return ((in->version == 4 && in->size == offsetof(struct RChipInfo, ni_mpll_ref_khz)) ||
+            (in->version == 5 && in->size == offsetof(struct RChipInfo, fan_min_rpm)) ||
+            (in->version == 6 && in->size == offsetof(struct RChipInfo, display_count)) ||
+            (in->version == RCHIP_INFO_VERSION && in->size == sizeof(*in))) &&
+           in->module[0] && in->module[sizeof(in->module)-1] == 0;
+}
+static inline int rchip_info_has_display_api(const struct RChipInfo *in)
+{
+    return rchip_info_valid(in) && in->version >= 7 &&
+           in->size >= offsetof(struct RChipInfo, display) + sizeof(in->display);
+}
+static inline const char *rchip_info_module(const struct RChipInfo *in)
+{
+    return !rchip_info_valid(in) ? "unknown" : in->version == 3 ?
+           "radeon.chip" : in->module;
+}
+/* New tools may still inspect version 3/4; never read beyond their block. */
+static inline uint32 rchip_info_ni_mclk(const struct RChipInfo *in,uint32 ad,uint32 ad2,uint32 dq,uint32 dq2)
+{
+    if (!rchip_info_valid(in) || in->version < 5) return 0;
+    uint32 khz=radeon_ni_mpll_calculate(in->ni_mpll,in->ni_mpll_count,in->ni_mpll_ref_khz,ad,ad2,dq,dq2);
+    if (khz) return khz;
+    return radeon_ni_mpll_match(in->ni_mpll,in->ni_mpll_count,ad,ad2,dq,dq2);
+}
+struct RadeonState;
+const struct RChipInfo *radeon_probe_driver_info(struct RadeonState *rs);
 
 #endif /* RCHIP_INFO_H */

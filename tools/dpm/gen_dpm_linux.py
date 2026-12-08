@@ -72,13 +72,16 @@ for n in [n for n in names if ':' in n]:
     forced.setdefault(f, []).append(v)
 names = [n for n in names if ':' not in n]
 INCLUDES = {
+    'rv770_smc.c': ['radeon.h','rv770d.h','rv770_dpm.h','rv770_smc.h','atom.h','radeon_ucode.h'],
+    'cypress_dpm.c': ['atom.h','cypress_dpm.h','evergreen.h','evergreend.h','r600_dpm.h','rv770.h','radeon.h','radeon_asic.h'],
+    'rv740_dpm.c': ['radeon.h','rv740d.h','r600_dpm.h','rv770.h','rv770_dpm.h','atom.h'],
     'radeon_atombios.c': ['radeon.h', 'atom.h', 'atom-bits.h', 'radeon_asic.h'],
     'r600.c':            ['radeon.h', 'radeon_asic.h', 'r600d.h'],
     'ni.c':              ['radeon.h', 'nid.h'],
     'r600_dpm.c':        ['radeon.h', 'radeon_asic.h', 'r600d.h', 'r600_dpm.h', 'atom.h'],
     'rv770_dpm.c':       ['radeon.h', 'radeon_asic.h', 'rv770.h', 'rv770d.h', 'r600_dpm.h', 'rv770_dpm.h',
                           'cypress_dpm.h', 'atom.h', 'evergreen.h'],
-    'btc_dpm.c':         ['atom.h', 'btc_dpm.h', 'cypress_dpm.h', 'evergreen.h', 'r600_dpm.h', 'rv770.h',
+    'btc_dpm.c':         ['atom.h', 'btc_dpm.h', 'btcd.h', 'cypress_dpm.h', 'evergreen.h', 'r600_dpm.h', 'rv770.h',
                           'radeon.h', 'radeon_asic.h'],
     'ni_dpm.c':          ['atom.h', 'evergreen.h', 'ni_dpm.h', 'nid.h', 'r600_dpm.h', 'rv770.h', 'radeon.h',
                           'radeon_asic.h'],
@@ -100,6 +103,10 @@ for f in byfile:
     if f not in INCLUDES:
         raise SystemExit('no include list for ' + f)
 for f in INCLUDES:
+    if f == 'ni_dpm.c':
+        # The complete native source, not a selected SI dependency subset.
+        open(os.path.join(OUT, 'lx_ni_dpm.c'), 'w').write(open(os.path.join(L, f)).read())
+        continue
     stem = f[:-2]
     src = open(os.path.join(L, f)).read()
     o = ['/* SPDX-License-Identifier: MIT */',
@@ -132,3 +139,20 @@ for f in INCLUDES:
     if os.path.exists(ad):
         o.append(open(ad).read())
     open(os.path.join(OUT, 'lx_%s.c' % stem), 'w').write('\n'.join(o))
+
+# AmigaOS NI error propagation and recovery. Fail on mismatched Linux input.
+import subprocess
+subprocess.run(['patch', '--batch', '--forward', '-p1', '-i',
+                os.path.join(HERE, 'ni_port_fixes.patch')], cwd=OUT, check=True)
+
+# Keep the common NI helpers in the SI build but exclude native NI DPM.
+subprocess.run(['patch', '--batch', '--forward', '-p1', '-i',
+                os.path.join(HERE, 'ni_build_families.patch')], cwd=OUT, check=True)
+
+# NI SPLL fixed-point correction and explicit DLL saturation.
+subprocess.run(['patch', '--batch', '--forward', '-p1', '-i',
+                os.path.join(HERE, 'ni_083_fixes.patch')], cwd=OUT, check=True)
+
+# Retain uploaded NI PLL words for read-only diagnostics.
+subprocess.run(['patch', '--batch', '--forward', '-p1', '-i',
+                os.path.join(HERE, 'ni_084_mpll.patch')], cwd=OUT, check=True)

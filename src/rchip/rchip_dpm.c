@@ -14,11 +14,11 @@
  *   rchip_dpm_display() after every mode set (rchip_scanout.c), and once
  *                       with the firmware mode when there is no mode
  *                       setting (rchip_modes.c);
- *   monitor task (0.60d) from the first mode set on: samples the live
- *                       values every 100 ms and writes one line every
- *                       5 s into the debug log (busy share, time per
- *                       level, PLL clocks, temperature, fan), so a slow
- *                       or stuck clock shows in the serial log.
+ *   monitor task (0.60d) from late init: services RadeonInfo display
+ *                       requests every 100 ms and, when DPM is active,
+ *                       samples live values and writes one line every 5 s
+ *                       into the debug log (busy share, time per level,
+ *                       PLL clocks, temperature, fan).
  * Every call that may change clocks holds accel_mutex and waits for both
  * engines first (Linux holds ring_lock and waits for the rings).
  */
@@ -31,6 +31,7 @@
 #include <dos/var.h>
 #include <dos/dostags.h>
 #include <proto/dos.h>
+#include "radeon/radeon_telemetry.h"
 
 /* "1920x1080" or "no display" (0.61: DPMS off) -- no sprintf in the chip */
 static const char *dpm_mode_name(const struct radeon_mode *m)
@@ -54,6 +55,9 @@ static const char *dpm_mode_name(const struct radeon_mode *m)
 }
 
 static void monitor_start(struct RChip *rc);
+static volatile BOOL dpm_changing;
+static struct RChip *g_mon_rc;
+static BOOL monitor_tried;
 
 static void dpm_idle(void *ctx)
 {
@@ -82,6 +86,13 @@ static void dpm_clk_info(struct RChip *rc)
     rs->clk.pp_states = st.num_ps;
     rs->clk.sclk = radeon_dpm_si_current_sclk(rs);
     rs->clk.mclk = radeon_dpm_si_current_mclk(rs);
+    if (rs->chip == CHIP_CAYMAN) {
+        uint32 cur = radeon_dpm_si_current_level(rs);
+        rs->clk.vddc = cur < st.n_levels ? st.level[cur].vddc_mv :
+                      (!st.n_levels && cur==0 ? st.boot_vddc_mv : 0);
+        rs->clk.vddci = cur < st.n_levels ? st.level[cur].vddci_mv :
+                       (!st.n_levels && cur==0 ? st.boot_vddci_mv : 0);
+    }
     rs->clk_sclk_khz = 0;               /* no static engine clock: no 850 MHz fallback */
 }
 
@@ -90,7 +101,7 @@ BOOL rchip_dpm_init(struct RChip *rc)
     struct RadeonState *rs = &rc->rs;
     uint32 ref = 0;
 
-    if (!rs->atom || rs->shared || rs->chip < CHIP_TAHITI || rs->chip > CHIP_HAINAN)
+    if (!rs->atom || rs->shared || (rs->chip != CHIP_CAYMAN && (rs->chip < CHIP_TAHITI || rs->chip > CHIP_HAINAN)))
         return FALSE;
     {
         uint8 *p = (uint8 *)&rs->clk;
@@ -102,9 +113,12 @@ BOOL rchip_dpm_init(struct RChip *rc)
     /* Linux si_init_golden_registers() runs before radeon_pm_init(): 0.61
      * writes the whole table just before this (rchip_init.c), including
      * MC_SEQ_PMG_PG_HWCNTL, which 0.54..0.60 wrote here on its own */
-    DCHIP("dpm: starting Linux SI DPM (si_dpm_init, si_dpm_setup_asic, si_dpm_enable)");
-    if (!radeon_dpm_si_init(rs, dpm_idle, rc)) {
-        DCHIP("dpm: not started -- clocks are set statically as before");
+    DCHIP("dpm: starting Linux %s DPM", rs->chip==CHIP_CAYMAN?"NI":"SI");
+    dpm_changing = TRUE;
+    BOOL started = radeon_dpm_si_init(rs, dpm_idle, rc);
+    dpm_changing = FALSE;
+    if (!started) {
+        DCHIP("dpm: not started%s", (rs->clk.flags & RADEON_CLK_NI_DPM_UNSAFE)?"; partial NI hardware start, no ATOM fallback":"; clocks are set statically as before");
         return FALSE;
     }
     dpm_clk_info(rc);
@@ -132,36 +146,60 @@ static uint32 g_level = 0;              /* what is set now */
 static BOOL dpm_set_level(struct RChip *rc, uint32 level, const char *why)
 {
     BOOL ok;
-    if (level > 2 || !radeon_dpm_si_active())
+    if (rc->resetting || level > 2 || !radeon_dpm_si_active())
         return FALSE;
     if (rc->accel_mutex) rc->IExec->MutexObtain(rc->accel_mutex);
-    rchip_accel_idle_locked(rc);
-    ok = radeon_dpm_si_force(&rc->rs, level);
+    ok = rchip_accel_idle_checked_locked(rc);
+    if (ok) {
+        dpm_changing = TRUE;
+        ok = radeon_dpm_si_force(&rc->rs, level);
+        dpm_changing = FALSE;
+    }
     if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
     if (ok) {
         g_level = level;
+        if(rc->rs.chip==CHIP_CAYMAN && level==0) DCHIP("dpm: Cayman AUTO SMC accepted; actual level transitions require monitor observation");
+        if (rc->rs.chip==CHIP_CAYMAN) dpm_clk_info(rc);
         DCHIP("dpm: performance level %s (%s)", g_level_name[level], why);
         rchip_dpm_info(rc);
-    } else
+    } else {
         DCHIP("dpm: performance level %s refused (%s)", g_level_name[level], why);
+        if (rc->rs.chip==CHIP_CAYMAN) rchip_dpm_info(rc);
+    }
     return ok;
 }
+
+static void monitor_start(struct RChip *rc);
 
 void rchip_dpm_late(struct RChip *rc)
 {
     struct RadeonState *rs = &rc->rs;
     struct radeon_dpm_status st;
 
-    if (!radeon_dpm_si_active())
+    if (!radeon_dpm_si_active()) {
+        if (rc->kms) monitor_start(rc);
         return;
+    }
     if (rc->accel_mutex) rc->IExec->MutexObtain(rc->accel_mutex);
-    rchip_accel_idle_locked(rc);
-    radeon_dpm_si_late(rs);
+    if(!rchip_accel_idle_checked_locked(rc)) {
+        if(rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
+        DCHIP("dpm: late state change skipped (GPU completion uncertain)");
+        if (rc->kms) monitor_start(rc);
+        return;
+    }
+    dpm_changing = TRUE;
+    if (rs->chip == CHIP_CAYMAN)
+        radeon_dpm_si_display(rs, rc->crtc,
+            rc->crtc>=0 && rc->fw_mode.clock ? &rc->fw_mode : NULL);
+    else radeon_dpm_si_late(rs);
+    dpm_changing = FALSE;
     if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
 
     radeon_dpm_si_status(rs, &st);
     if (st.state != RADEON_DPM_ACTIVE) {
-        DCHIP("dpm: late enable failed -- DPM off, the card stays in the boot state");
+        DCHIP("dpm: late enable failed; PM state not confirmed");
+        rchip_dpm_info(rc);
+        if (rc->kms) monitor_start(rc);
         return;
     }
     dpm_clk_info(rc);
@@ -171,8 +209,12 @@ void rchip_dpm_late(struct RChip *rc)
           (unsigned long)radeon_dpm_si_current_mclk(rs) / 1000,
           (long)radeon_dpm_si_temp(rs) / 1000);
     rchip_dpm_info(rc);
+    if(rs->chip==CHIP_CAYMAN)
+        DCHIP("dpm: Cayman VBIOS fan metadata: no_fan %u, tach pulses %u, fan table %u/%u/%u (0.01 percent); firmware policy preserved, PWM/RPM hardware readback unavailable",
+              (unsigned)st.no_fan,(unsigned)st.fan_pulses,(unsigned)st.fan_pwm_min,(unsigned)st.fan_pwm_med,(unsigned)st.fan_pwm_high);
     dpm_set_level(rc, DPM_LEVEL_DEFAULT,
                   "default; RadeonInfo or ENV:radeon.chip/dpm_level = auto|low|high change it");
+    if (rc->kms) monitor_start(rc);
 }
 
 void rchip_dpm_display(struct RChip *rc, const struct radeon_mode *m)
@@ -181,16 +223,22 @@ void rchip_dpm_display(struct RChip *rc, const struct radeon_mode *m)
     struct radeon_dpm_status st;
     uint32 i;
 
-    if (!radeon_dpm_si_active())
+    if (rc->resetting || !radeon_dpm_si_active())
         return;
     if (rc->accel_mutex) rc->IExec->MutexObtain(rc->accel_mutex);
-    rchip_accel_idle_locked(rc);
+    if(!rchip_accel_idle_checked_locked(rc)) {
+        if(rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
+        DCHIP("dpm: display state change skipped (GPU completion uncertain)"); return;
+    }
+    dpm_changing = TRUE;
     radeon_dpm_si_display(rs, rc->crtc, m);
+    dpm_changing = FALSE;
     if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
 
     radeon_dpm_si_status(rs, &st);
     if (st.state != RADEON_DPM_ACTIVE) {
-        DCHIP("dpm: late enable failed -- DPM off, the card stays in the boot state");
+        DCHIP("dpm: display state change failed; PM state not confirmed");
+        rchip_dpm_info(rc);
         return;
     }
     dpm_clk_info(rc);
@@ -202,7 +250,7 @@ void rchip_dpm_display(struct RChip *rc, const struct radeon_mode *m)
           (unsigned long)radeon_dpm_si_current_sclk(rs) / 1000,
           (unsigned long)radeon_dpm_si_current_mclk(rs) / 1000,
           (long)radeon_dpm_si_temp(rs) / 1000,
-          st.no_fan ? "none" : st.ucode_fan ? "controlled by the SMC (VBIOS fan table)" : "VBIOS default");
+          st.no_fan ? "none" : rs->chip==CHIP_CAYMAN ? "control/PWM not verified (NI)" : st.ucode_fan ? "controlled by the SMC (VBIOS fan table)" : "VBIOS default");
     for (i = 0; i < st.n_levels; i++)
         DCHIP("dpm:   level %lu: engine %lu MHz, memory %lu MHz, VDDC %u mV, VDDCI %u mV, PCIe gen %u",
               (unsigned long)i, (unsigned long)st.level[i].sclk_khz / 1000,
@@ -219,8 +267,6 @@ void rchip_dpm_display(struct RChip *rc, const struct radeon_mode *m)
  * --------------------------------------------------------------------- */
 #define MON_SAMPLE_US   100000
 #define MON_SAMPLES     50              /* 5 s */
-
-static struct RChip *g_mon_rc;
 
 /* "k:pp%" (space before all but the first), no C library in the chip */
 static uint32 put_level(char *b, uint32 p, uint32 k, uint32 pct)
@@ -303,7 +349,7 @@ static BOOL env_start(struct ExecIFace *IExec)
     IDOS = (struct DOSIFace *)IExec->GetInterface(DOSBase, "main", 1, NULL);
     if (IDOS) {
         ok = IDOS->CreateNewProcTags(NP_Entry, (APTR)env_main,
-                                     NP_Name, "radeon.chip dpm settings",
+                                     NP_Name, RCHIP_LIB_NAME " dpm settings",
                                      NP_WindowPtr, (APTR)-1,
                                      NP_Child, FALSE,
                                      TAG_END) != NULL;
@@ -324,6 +370,11 @@ static void monitor_main(void)
     uint32 lvl[16], busy = 0, n = 0, quiet = 0, i;
     int32 last_temp = -100;
     uint32 last_level = 99;
+    uint32 auto_seen=0; BOOL auto_reported=FALSE;
+    uint32 auto_samples=0;
+    BOOL env_tried = FALSE;
+    uint32 env_wait = 0;
+    struct radeon_load_sample ni_load={0};
 
     if (!rc || !rc->IExec)
         return;
@@ -333,26 +384,34 @@ static void monitor_main(void)
         tr = (struct TimeRequest *)IExec->AllocSysObjectTags(ASOT_IOREQUEST,
                 ASOIOR_Size, sizeof(struct TimeRequest), ASOIOR_ReplyPort, port, TAG_END);
     if (!tr || IExec->OpenDevice("timer.device", UNIT_MICROHZ, (struct IORequest *)tr, 0) != 0) {
-        DCHIP("dpm: monitor: no timer.device -- no level log");
+        DCHIP("dpm/control: no timer.device -- display requests and DPM monitor unavailable");
+        rchip_info_display_control_ready(FALSE);
         if (tr) IExec->FreeSysObject(ASOT_IOREQUEST, tr);
         if (port) IExec->FreeSysObject(ASOT_PORT, port);
         return;
     }
-    DCHIP("dpm: monitor running (one line every 5 s: 3D engine busy, time per level, "
-          "PLL clocks, temperature, fan)");
+    rchip_info_display_control_ready(TRUE);
+    DCHIP("dpm/control: monitor running (display requests every 100 ms; DPM telemetry when active)");
     for (i = 0; i < 16; i++) lvl[i] = 0;
-    for (;;) {
+    while (!rc->resetting) {
         struct radeon_si_live lv;
-        tr->Request.io_Command = TR_ADDREQUEST;
-        tr->Time.Seconds = 0;
-        tr->Time.Microseconds = MON_SAMPLE_US;
-        IExec->DoIO((struct IORequest *)tr);
+        /* Fast NI read-only sampling, but keep the power-state/SMC update
+         * cadence at 100ms. SI path is unchanged. */
+        unsigned sub=rc->rs.chip==CHIP_CAYMAN?20:1;
+        for(unsigned j=0;j<sub;j++) {
+            tr->Request.io_Command = TR_ADDREQUEST;
+            tr->Time.Seconds = 0;
+            tr->Time.Microseconds = MON_SAMPLE_US/sub;
+            IExec->DoIO((struct IORequest *)tr);
+            if (rc->resetting) return; /* Exec reset owns the old task/resources */
+            if(sub>1 && radeon_dpm_si_active())
+                radeon_load_add(&ni_load,rad_rreg32(&rc->rs,0x8010),rad_rreg32(&rc->rs,0xc114));
+        }
+        rchip_info_display_process(rc);
         if (!radeon_dpm_si_active())
             continue;
         {
             volatile uint32 *req = rchip_info_force_req();
-            static BOOL env_tried;
-            static uint32 env_wait;
             if (req && *req) {
                 uint32 r = *req;
                 *req = 0;
@@ -365,13 +424,33 @@ static void monitor_main(void)
             }
         }
         radeon_si_live_read(&rc->rs, rc->rs.clk.ref_khz, &lv);
+        if(rc->rs.chip==CHIP_CAYMAN) {
+            if(g_level==0 && lv.cur_level<3 && lv.cur_level==lv.target_level && lv.sclk_khz && lv.temp_c>=0) {
+                /* Match the actual SPLL clock against the selected table
+                 * entry (1% or 1 MHz tolerance). Never count a transient. */
+                uint32 nominal=radeon_dpm_si_current_sclk(&rc->rs);
+                uint32 delta=lv.sclk_khz>nominal?lv.sclk_khz-nominal:nominal-lv.sclk_khz;
+                if(nominal && delta<=nominal/100+1000u) { auto_seen|=1u<<lv.cur_level; auto_samples++; }
+                if(!auto_reported && (auto_seen&(auto_seen-1))) {
+                    DCHIP("dpm: Cayman AUTO observed multiple valid hardware levels (mask %lx); thermal/fan regulation not proven",(unsigned long)auto_seen);
+                    auto_reported=TRUE;
+                }
+            } else if(g_level!=0) { auto_seen=0; auto_samples=0; auto_reported=FALSE; }
+        }
         lvl[lv.cur_level & 15]++;
         if (lv.gui_busy) busy++;
         if (++n < MON_SAMPLES)
             continue;
         {
-            BOOL same = busy == 0 && lvl[lv.cur_level & 15] == n && lv.cur_level == last_level &&
+            BOOL same = busy == 0 && ni_load.busy == 0 && ni_load.movement == 0 && lvl[lv.cur_level & 15] == n && lv.cur_level == last_level &&
                         lv.temp_c >= last_temp - 1 && lv.temp_c <= last_temp + 1;
+            if(rc->rs.chip==CHIP_CAYMAN && g_level==0 && (!same || quiet>=11 || auto_samples==n)) {
+                uint32 pm=rad_rreg32(&rc->rs,0x63c), th=rad_rreg32(&rc->rs,0x72c);
+                DCHIP("dpm: Cayman AUTO evidence levels %lx, valid matched samples %lu; thermal register protection %s, threshold %lu C; fan PWM/RPM not verified",
+                      (unsigned long)auto_seen,(unsigned long)auto_samples,
+                      pm==0xffffffffu || th==0xffffffffu?"unreadable":(pm&4u)?"disabled":"enabled",
+                      (unsigned long)(th==0xffffffffu?0:(th>>14)&255u));
+            }
             if (!same || ++quiet >= 12) {
                 char pl[96];
                 uint32 p = 0, k;
@@ -384,7 +463,17 @@ static void monitor_main(void)
                  * (si_dpm_get_current_mclk: the level's value) -- the MPLL
                  * decode is only right for the boot setting (0.60d showed 699
                  * for 1400 MHz) */
-                DCHIP("dpm: 5 s: 3D engine busy %lu%s, time per level %s; now level %lu (target %lu, %s), "
+                if (rc->rs.chip==CHIP_CAYMAN) {
+                    DCHIP("dpm: Cayman sampled GPU busy %lu%s (%lu/%lu valid); CP submissions seen in %lu/%lu intervals (not utilization)",
+                          (unsigned long)radeon_load_percent(&ni_load),ni_load.valid?"%":" unavailable",
+                          (unsigned long)ni_load.busy,(unsigned long)ni_load.valid,
+                          (unsigned long)ni_load.movement,(unsigned long)ni_load.intervals);
+                    DCHIP("dpm: 5 s: sampled 3D engine busy %lu%s, time per level %s; now level %lu (target %lu, %s), engine %lu.%03lu MHz (SPLL), memory %lu MHz (level table), %ld C, fan n/a (NI PWM/RPM not decoded)",
+                          (unsigned long)radeon_load_percent(&ni_load), ni_load.valid?"%":" unavailable", pl, (unsigned long)lv.cur_level,
+                          (unsigned long)lv.target_level, g_level_name[g_level],
+                          (unsigned long)lv.sclk_khz / 1000, (unsigned long)lv.sclk_khz % 1000,
+                          (unsigned long)radeon_dpm_si_current_mclk(&rc->rs) / 1000, (long)lv.temp_c);
+                } else DCHIP("dpm: 5 s: 3D engine busy %lu%s, time per level %s; now level %lu (target %lu, %s), "
                       "engine %lu MHz (SPLL), memory %lu MHz, %ld C, fan %ld%s",
                       (unsigned long)(busy * 100 / n), "%", pl, (unsigned long)lv.cur_level,
                       (unsigned long)lv.target_level, g_level_name[g_level],
@@ -398,17 +487,38 @@ static void monitor_main(void)
         }
         for (i = 0; i < 16; i++) lvl[i] = 0;
         busy = n = 0;
+        auto_samples=0;
+        radeon_load_clear(&ni_load);
     }
 }
 
 static void monitor_start(struct RChip *rc)
 {
-    static BOOL tried;
-    if (tried || !radeon_dpm_si_active())
+    if (monitor_tried || !rc || !rc->kms || rc->resetting)
         return;
-    tried = TRUE;
+    monitor_tried = TRUE;
     g_mon_rc = rc;
-    if (!rc->IExec->CreateTaskTags("radeon.chip dpm monitor", 0,
-                                   (CONST_APTR)monitor_main, 16384, TAG_END))
-        DCHIP("dpm: monitor: no task -- no level log");
+    if (!rc->IExec->CreateTaskTags(RCHIP_LIB_NAME " dpm/control monitor", 0,
+                                   (CONST_APTR)monitor_main, 16384, TAG_END)) {
+        DCHIP("dpm/control: no task -- RadeonInfo display requests unavailable");
+        rchip_info_display_control_ready(FALSE);
+    }
+}
+
+void rchip_dpm_forget(void)
+{
+    g_mon_rc = NULL;
+    monitor_tried = FALSE;
+    dpm_changing = FALSE;
+    g_level = 0;
+    radeon_dpm_si_forget();
+}
+
+BOOL rchip_dpm_reset_stop(struct RChip *rc)
+{
+    if (dpm_changing) {
+        DCHIP("reboot: DPM transition interrupted; no unsafe power-state change");
+        return FALSE;
+    }
+    return radeon_dpm_si_shutdown(&rc->rs);
 }

@@ -15,9 +15,8 @@
  *     (CG_THERMAL_STATUS / CG_FDO_CTRL1, Linux
  *     si_fan_ctrl_get_fan_speed_percent), GPU load (GRBM_STATUS GUI_ACTIVE,
  *     sampled 20 times a second).
- * The memory clock is not decoded from the MPLL (the decode is not proven
- * for every setting); it is the value the driver gave SetMemoryClock, and
- * without DPM it does not change afterwards.
+ * NI memory clock: live AD/DQ PLL words matched against ATOM/SMC records.
+ * For other families the DPM table remains the source of the memory clock.
  *
  * Build: make -f Makefile.radeon info   (links -lauto -lraauto)
  */
@@ -35,6 +34,7 @@
 #include <gadgets/chooser.h>
 #include <gadgets/button.h>
 #include <dos/var.h>
+#include <dos/dostags.h>
 #include <images/label.h>
 #include <reaction/reaction.h>
 #include <reaction/reaction_macros.h>
@@ -55,8 +55,13 @@
 #include <string.h>
 
 #include "rchip/rchip_info.h"
+#include "rchip/rchip_library_version.h"
+#include "radeon/radeon_telemetry.h"
 
-static const char vers[] __attribute__((used)) = "$VER: RadeonInfo 0.60f (01.12.2026)";
+#include "radeon/radeon_version.h"
+
+static const char vers[] __attribute__((used)) =
+    "$VER: RadeonInfo " RADEON_RELEASE_TEXT " (" RADEON_RELEASE_DATE ")";
 
 /* ---- registers (byte offsets, Linux radeon sid.h) ---------------------- */
 #define CG_SPLL_FUNC_CNTL       0x600
@@ -90,12 +95,24 @@ static uint32 sclk_khz(void)
     return (ref * (fb >> 14) + (ref * (fb & 0x3fff)) / 16384) / (refdiv * pdiv);
 }
 
+/* Read both NI PLLs twice to avoid a mixed transition snapshot. */
+static uint32 ni_live_mclk(void)
+{
+    uint32 a=rreg(0x624), a2=rreg(0x628), d=rreg(0x62c), d2=rreg(0x630);
+    if(a!=rreg(0x624) || a2!=rreg(0x628) || d!=rreg(0x62c) || d2!=rreg(0x630)) return 0;
+    return rchip_info_ni_mclk(I,a,a2,d,d2);
+}
+
 /* Linux si_get_temperature(): -1 = not readable / not valid */
 static int temperature(void)
 {
-    uint32 t = rreg(CG_MULT_THERMAL_STATUS);
+    uint32 t = rreg(!strcmp(I->chip,"cayman")?0x740:CG_MULT_THERMAL_STATUS);
     if (t == 0xFFFFFFFFu)
         return -1;
+    if (!strcmp(I->chip,"cayman")) {
+        t=(t>>16)&0x7ffu;
+        return (t&0x700)?-1:(int)(t/2);
+    }
     t = (t & 0x0003fe00u) >> 9;
     if (t & 0x200)
         return -1;
@@ -105,6 +122,7 @@ static int temperature(void)
 /* Linux si_fan_ctrl_get_fan_speed_percent(): -1 = unknown */
 static int fan_percent(void)
 {
+    if (!strcmp(I->chip,"cayman")) return -1;
     uint32 c1 = rreg(CG_FDO_CTRL1), st = rreg(CG_THERMAL_STATUS);
     if (c1 == 0xFFFFFFFFu || st == 0xFFFFFFFFu)
         return -1;
@@ -121,7 +139,7 @@ static int dpm_level(void)
 {
     if (I->dpm_state != 1 || !I->dpm_n_levels)
         return -1;
-    uint32 r = rreg(TARGET_AND_CURRENT_PROFILE_INDEX);
+    uint32 r = rreg(!strcmp(I->chip,"cayman")?0x66c:TARGET_AND_CURRENT_PROFILE_INDEX);
     if (r == 0xFFFFFFFFu)
         return -1;
     r = (r >> 4) & 0xf;
@@ -187,9 +205,13 @@ static const char *pcie_gen(uint8 s)
 }
 
 /* ---- lists: one list browser each; tab_of[] is the tab that shows it ---- */
-enum { PG_CARD, PG_CLOCK, PG_DPM, PG_CLKDET, PG_SENS, PG_MEM, PG_DISP, PG_NUM };
-static const int tab_of[PG_NUM] = { 0, 1, 1, 1, 2, 3, 4 };
-enum { GID_TABS = 1, GID_LOAD, GID_TEMP, GID_FAN, GID_LEVEL, GID_SAVE, GID_LB0 };
+enum { PG_CARD, PG_CLOCK, PG_DPM, PG_CLKDET, PG_SENS, PG_MEM, PG_DISP, PG_CONN, PG_NUM };
+static const int tab_of[PG_NUM] = { 0, 1, 1, 1, 2, 3, 4, 4 };
+enum {
+    GID_TABS = 1, GID_LOAD, GID_TEMP, GID_FAN, GID_LEVEL, GID_SAVE, GID_LB0,
+    GID_DISPLAY_CHOICE = 32, GID_DISPLAY_APPLY, GID_DISPLAY_REFRESH,
+    GID_SYSTEM_WARM, GID_SYSTEM_COLD
+};
 
 struct Page {
     Object *lb;
@@ -200,6 +222,11 @@ struct Page {
 
 static struct Page P[PG_NUM];
 static Object *win_obj, *tabs, *g_load, *g_temp, *g_fan, *g_level;
+static Object *g_display_choice, *g_display_apply, *g_display_refresh;
+static char display_choice_text[RCHIP_DISPLAY_MAX_CONNECTORS][80];
+static CONST_STRPTR display_choices[RCHIP_DISPLAY_MAX_CONNECTORS + 1];
+static BOOL display_waiting;
+static uint32 display_generation_seen;
 /* 0.60f: Linux power_dpm_force_performance_level, chooser order = enum radeon_dpm_forced_level */
 static CONST_STRPTR level_labels[] = { "auto (by load)", "low", "high", NULL };
 static CONST_STRPTR level_env[] = { "auto", "low", "high" };
@@ -247,6 +274,75 @@ static void page_end(struct Page *p, int index)
         IIntuition->SetAttrs(p->lb, LISTBROWSER_Labels, &p->list, LISTBROWSER_Top, top, TAG_DONE);
 }
 
+/* Read the on-disk version without opening/initialising any 3D library.
+ * This is inventory, not a live Mesa context test. Scan once
+ * when RadeonInfo starts, not from the timer or the resident chip module.
+ * Preserve 256 bytes across reads, including split $VER strings. */
+struct LibraryInventory {
+    const char *name, *path;
+    char status[96];
+    int found;
+};
+enum { LIB_MESA };
+static struct LibraryInventory inventory[] = {
+    { "mesa.library", "LIBS:mesa.library", "not checked", 0 }
+};
+static void scan_libraries(void)
+{
+    static unsigned char buf[4096+256];
+    for (unsigned i=0; i<sizeof(inventory)/sizeof(inventory[0]); ++i) {
+        struct LibraryInventory *v=&inventory[i];
+        BPTR f=IDOS->Open(v->path, MODE_OLDFILE);
+        if (!f) {
+            LONG err=IDOS->IoErr();
+            v->found=0;
+            if (err==ERROR_OBJECT_NOT_FOUND || err==ERROR_DIR_NOT_FOUND)
+                snprintf(v->status,sizeof(v->status),"not found in LIBS:");
+            else snprintf(v->status,sizeof(v->status),"cannot inspect (DOS error %ld)",(long)err);
+            continue;
+        }
+        v->found=1;
+        size_t keep=0; unsigned total=0, major=0, minor=0;
+        snprintf(v->status,sizeof(v->status),"file found; version unknown");
+        while (total<64u*1024u*1024u) {
+            LONG got=IDOS->Read(f,buf+keep,4096);
+            if (got<0) {
+                snprintf(v->status,sizeof(v->status),"file found; read error %ld",(long)IDOS->IoErr());
+                break;
+            }
+            if (!got) break;
+            total+=(unsigned)got;
+            size_t n=keep+(size_t)got;
+            if (rchip_library_version(buf,n,v->name,&major,&minor)) {
+                snprintf(v->status,sizeof(v->status),"v%u.%u found (disk)",major,minor);
+                break;
+            }
+            keep=n<256?n:256;
+            memmove(buf,buf+n-keep,keep);
+        }
+        IDOS->Close(f);
+    }
+}
+static int known_si_gpu(void)
+{
+    return !strcmp(I->chip,"tahiti") || !strcmp(I->chip,"pitcairn") ||
+           !strcmp(I->chip,"verde") || !strcmp(I->chip,"oland");
+}
+static const char *mesa_backend_status(void)
+{
+    if (!strcmp(I->chip,"cayman")) return "R600 required; known OS4 port lacks it";
+    if (!known_si_gpu()) return "GPU support not verified";
+    if (!(I->features & RCHIP_F_RM)) return "RM unavailable";
+    if (!inventory[LIB_MESA].found) return "library not detected on disk";
+    return "RadeonSI candidate; context not tested";
+}
+static void fill_3d_inventory(struct Page *p)
+{
+    row2(p,"RadeonHD_RM.resource",yesno(I->features & RCHIP_F_RM));
+    row2(p,"mesa.library",inventory[LIB_MESA].status);
+    row2(p,"Mesa GPU compatibility",mesa_backend_status());
+}
+
 /* ---- the pages' contents ----------------------------------------------- */
 static void fill_card(void)
 {
@@ -255,7 +351,7 @@ static void fill_card(void)
     const char *sv = sub_vendor(I->sub_vendor);
 
     page_begin(p);
-    snprintf(b, sizeof(b), "radeon.chip %s", I->driver);
+    snprintf(b, sizeof(b), "%s %s", rchip_info_module(I), I->driver);
     row2(p, "Driver", b);
     snprintf(b, sizeof(b), "%s, %s", I->chip, I->family);
     row2(p, "Graphics chip", b);
@@ -281,16 +377,19 @@ static void fill_card(void)
     row2(p, "Screen modes set by the driver", yesno(I->features & RCHIP_F_KMS));
     row2(p, "DMA engine (2D copies)", yesno(I->features & RCHIP_F_DMA));
     row2(p, "3D engine", yesno(I->features & RCHIP_F_GFX));
-    row2(p, "2D drawing on the 3D engine", yesno(I->features & RCHIP_F_GFX2D));
+    row2(p, "Native 2D raster ops on 3D engine", yesno(I->features & RCHIP_F_GFX2D));
+    if (!strcmp(I->chip,"cayman"))
+        row2(p, "Native VLIW4 rendering", (I->features & RCHIP_F_RM) ?
+             "Render prerequisite passed at init" : "See native render self-tests");
     row2(p, "GART", yesno(I->features & RCHIP_F_GART));
-    row2(p, "Mesa (RadeonHD_RM.resource)", yesno(I->features & RCHIP_F_RM));
+    fill_3d_inventory(p);
     page_end(p, PG_CARD);
 }
 
 static const char *dpm_text(void)
 {
     switch (I->dpm_state) {
-    case 1:  return "dynamic (Linux SI DPM): the SMC changes the level by load";
+    case 1:  return I->dpm_forced==2?"DPM: forced high":I->dpm_forced==1?"DPM: forced low":"DPM: automatic (SMC by load)";
     case 2:  return "static: DPM could not be started (see the log)";
     default: return "static";
     }
@@ -333,7 +432,7 @@ static void fill_clock(uint32 live_sclk)
     page_begin(d);
     if (!(f & RCHIP_C_VALID)) {
         row(p, "No clock/voltage data from the driver", NULL, NULL, NULL, NULL, NULL);
-        row2(d, "Reason", "no AtomBIOS, or not a Southern Islands card");
+        row2(d, "Reason", "no supported clock/voltage information");
         page_end(p, PG_CLOCK);
         page_end(d, PG_CLKDET);
         return;
@@ -344,20 +443,20 @@ static void fill_clock(uint32 live_sclk)
     mhz(bt, sizeof(bt), I->boot_sclk); mhz(mx, sizeof(mx), I->max_sclk);
     row(p, "Engine clock", a, s, pp, bt, mx);
 
-    mhz(a, sizeof(a), cl ? cl->mclk : I->mclk); mhz(s, sizeof(s), cl ? cl->mclk : I->mclk);
+    mhz(a, sizeof(a), !strcmp(I->chip,"cayman") ? ni_live_mclk() : cl ? cl->mclk : I->mclk); mhz(s, sizeof(s), cl ? cl->mclk : I->mclk);
     mhz(pp, sizeof(pp), I->pp_mclk); mhz(bt, sizeof(bt), I->boot_mclk); mhz(mx, sizeof(mx), I->max_mclk);
-    row(p, "Memory clock", a, s, pp, bt, mx);
+    row(p, !strcmp(I->chip,"cayman") ? "Memory clock (PLL / table)" : "Memory clock", a, s, pp, bt, mx);
 
     /* VDDC: the level's (DPM), what the driver set, otherwise the boot value */
     mv(a, sizeof(a), cl ? cl->vddc : (f & RCHIP_C_VDDC_SET) ? I->vddc : I->boot_vddc);
     mv(s, sizeof(s), cl ? cl->vddc : (f & RCHIP_C_VDDC_SET) ? I->vddc : 0);
     mv(pp, sizeof(pp), I->pp_vddc); mv(bt, sizeof(bt), I->boot_vddc);
-    row(p, "VDDC (GPU)", a, s, pp, bt, "-");
+    row(p, cl ? "VDDC (level table)" : "VDDC (GPU)", a, s, pp, bt, "-");
 
     mv(a, sizeof(a), cl ? cl->vddci : (f & RCHIP_C_VDDCI_SET) ? I->vddci : 0);
     mv(s, sizeof(s), cl ? cl->vddci : (f & RCHIP_C_VDDCI_SET) ? I->vddci : 0);
     mv(pp, sizeof(pp), I->pp_vddci);
-    row(p, "VDDCI (memory I/O)", a, s, pp, "-", "-");
+    row(p, cl ? "VDDCI (level table)" : "VDDCI (memory I/O)", a, s, pp, "-", "-");
     page_end(p, PG_CLOCK);
     fill_dpm(cur);
 
@@ -403,7 +502,7 @@ static void fill_clock(uint32 live_sclk)
     page_end(d, PG_CLKDET);
 }
 
-static void fill_sens(uint32 live_sclk, int temp, int fan, uint32 load, BOOL load_ok)
+static void fill_sens(uint32 live_sclk, int temp, int fan, uint32 load, BOOL load_ok, const struct radeon_load_sample *ls)
 {
     struct Page *p = &P[PG_SENS];
     char b[64];
@@ -418,18 +517,34 @@ static void fill_sens(uint32 live_sclk, int temp, int fan, uint32 load, BOOL loa
         if (cur >= 0) {
             snprintf(b, sizeof(b), "%d of %lu", cur, (unsigned long)I->dpm_n_levels);
             row2(p, "Power level (DPM)", b);
-            mhz(b, sizeof(b), I->dpm_level[cur].mclk);
-            row2(p, "Memory clock", b);
+            mhz(b, sizeof(b), !strcmp(I->chip,"cayman") ? ni_live_mclk() : I->dpm_level[cur].mclk);
+            row2(p, !strcmp(I->chip,"cayman") ? "Memory clock (PLL decode/match)" : "Memory clock", b);
         } else
             row2(p, "Power level (DPM)", "not readable");
     }
     if (fan >= 0) snprintf(b, sizeof(b), "%d %%", fan); else snprintf(b, sizeof(b), "not readable");
     row2(p, "Fan (PWM duty cycle)", b);
+    if (!strcmp(I->chip,"cayman")) {
+        row2(p, "Fan speed (RPM)", "not verified / not readable");
+        if (I->version >= 6 && I->fan_max_rpm && I->fan_min_rpm <= I->fan_max_rpm) {
+            snprintf(b,sizeof(b),"%u - %u RPM (not measured)",(unsigned)I->fan_min_rpm,(unsigned)I->fan_max_rpm);
+            row2(p,"Fan range (VBIOS)",b);
+        }
+        if (!I->fan_none) {
+            int nominal=radeon_fan_curve(temp*100,I->fan_t_min,I->fan_t_med,I->fan_t_high,
+                                         I->fan_pwm_min,I->fan_pwm_med,I->fan_pwm_high);
+            if(nominal>=0) {
+                snprintf(b,sizeof(b),"%d.%02d %% (not measured)",nominal/100,nominal%100);
+                row2(p,"Nominal fan curve (VBIOS)",b);
+            }
+            snprintf(b,sizeof(b),"%u",I->fan_pulses); row2(p,"Tach pulses / revolution",b);
+        }
+    }
     if (I->fan_none)
         row2(p, "Fan control", "no fan (VBIOS)");
     else
-        row2(p, "Fan control", I->fan_ucode ? "SMC, by the VBIOS fan table" : "VBIOS default");
-    if (!I->fan_none && I->fan_ucode) {
+        row2(p, "Fan control", !strcmp(I->chip,"cayman") ? "NI control/PWM not verified" : I->fan_ucode ? "SMC, by the VBIOS fan table" : "VBIOS default");
+    if (!I->fan_none && (I->fan_ucode || I->fan_t_max)) {
         char t[96];
         snprintf(t, sizeof(t), "%u \xb0" "C %u %%, %u \xb0" "C %u %%, %u \xb0" "C %u %%",
                  I->fan_t_min / 100, I->fan_pwm_min / 100, I->fan_t_med / 100, I->fan_pwm_med / 100,
@@ -438,10 +553,18 @@ static void fill_sens(uint32 live_sclk, int temp, int fan, uint32 load, BOOL loa
     }
     if (I->temp_alert_max) {
         snprintf(b, sizeof(b), "%ld \xb0" "C", (long)(I->temp_alert_max / 1000));
-        row2(p, "Thermal limit (SMC throttles)", b);
+        row2(p, "Thermal limit (configured)", b);
     }
-    if (load_ok) snprintf(b, sizeof(b), "%lu %%", (unsigned long)load); else snprintf(b, sizeof(b), "not readable");
-    row2(p, "GPU load (graphics engine busy)", b);
+    if (load_ok && ls && !ls->busy && ls->movement && !strcmp(I->chip,"cayman"))
+        snprintf(b,sizeof(b),"0 %% sampled; CP active (not actual load)");
+    else if (load_ok) snprintf(b, sizeof(b), "%lu %%", (unsigned long)load); else snprintf(b, sizeof(b), "not readable");
+    row2(p, "GPU load (sampled GUI_ACTIVE)", b);
+    if (!strcmp(I->chip,"cayman") && ls) {
+        snprintf(b,sizeof(b),"%lu / %lu intervals (not load %%)",(unsigned long)ls->movement,(unsigned long)ls->intervals);
+        row2(p,"CP ring submission activity",b);
+        snprintf(b,sizeof(b),"%lu valid / %lu busy",(unsigned long)ls->valid,(unsigned long)ls->busy);
+        row2(p,"GPU load samples",b);
+    }
     page_end(p, PG_SENS);
 }
 
@@ -473,26 +596,26 @@ static void fill_mem(void)
     snprintf(b, sizeof(b), "%lu.%lu MB", (unsigned long)(I->p96_kb >> 10), (unsigned long)(((I->p96_kb & 1023) * 10) >> 10));
     row2(p, "Picasso96 video memory", b);
     snprintf(b, sizeof(b), "%lu MB", (unsigned long)I->rm_vram_mb);
-    row2(p, "VRAM for Mesa", I->rm_vram_mb ? b : "-");
+    row2(p, "VRAM for RM", I->rm_vram_mb ? b : "-");
     snprintf(b, sizeof(b), "%lu MB", (unsigned long)I->gart_mb);
     row2(p, "GART", I->gart_mb ? b : "off");
     snprintf(b, sizeof(b), "%lu MB (main memory, on demand)", (unsigned long)I->gtt_mb);
-    row2(p, "GTT for Mesa", I->gtt_mb ? b : "-");
+    row2(p, "GTT for RM", I->gtt_mb ? b : "-");
     row2(p, "", "");
     snprintf(b, sizeof(b), "%lu", (unsigned long)I->live_rm_contexts);
-    row2(p, "Mesa contexts open", b);
+    row2(p, "RM contexts open", b);
     snprintf(b, sizeof(b), "%lu", (unsigned long)I->live_rm_buffers);
-    row2(p, "Mesa buffers", b);
+    row2(p, "RM buffers", b);
     snprintf(b, sizeof(b), "%lu.%lu MB", (unsigned long)(I->live_vram_used_kb >> 10),
              (unsigned long)(((I->live_vram_used_kb & 1023) * 10) >> 10));
-    row2(p, "VRAM in use (Mesa)", b);
+    row2(p, "VRAM in use (RM)", b);
     snprintf(b, sizeof(b), "%lu.%lu MB", (unsigned long)(I->live_gtt_used_kb >> 10),
              (unsigned long)(((I->live_gtt_used_kb & 1023) * 10) >> 10));
-    row2(p, "GTT in use (Mesa)", b);
+    row2(p, "GTT in use (RM)", b);
     snprintf(b, sizeof(b), "%lu", (unsigned long)I->live_rm_refused);
     row2(p, "Memory requests refused", b);
     snprintf(b, sizeof(b), "%lu", (unsigned long)I->live_client_ibs);
-    row2(p, "Command buffers run for Mesa", b);
+    row2(p, "RM command buffers run", b);
     page_end(p, PG_MEM);
 }
 
@@ -516,6 +639,187 @@ static void fill_disp(void)
     } else
         row2(p, "Screen mode", "not known to the driver yet");
     page_end(p, PG_DISP);
+}
+
+static int display_api_valid(void)
+{
+    return rchip_info_has_display_api(I);
+}
+
+static void build_display_choices(void)
+{
+    uint32 n = display_api_valid() ? I->display_count : 0;
+    if (n > RCHIP_DISPLAY_MAX_CONNECTORS) n = RCHIP_DISPLAY_MAX_CONNECTORS;
+    for (uint32 i = 0; i < n; i++) {
+        const struct RChipDisplayInfo *d = &I->display[i];
+        const char *state = !d->connected ? "not connected" :
+                            !d->edid_valid ? "present; EDID unavailable" :
+                            d->active ? "active" : "connected";
+        snprintf(display_choice_text[i], sizeof(display_choice_text[i]), "%s - %s (%s)",
+                 d->connector[0] ? d->connector : "Connector",
+                 d->monitor[0] ? d->monitor : "unknown monitor", state);
+        display_choices[i] = display_choice_text[i];
+    }
+    if (!n) {
+        snprintf(display_choice_text[0], sizeof(display_choice_text[0]), "%s",
+                 display_api_valid() ? "No monitor connectors found" : "Display control unavailable");
+        display_choices[0] = display_choice_text[0];
+    }
+    display_choices[n ? n : 1] = NULL;
+}
+
+static void refresh_display_chooser(void)
+{
+    uint32 selected = 0;
+    BOOL disabled = !display_api_valid() || I->display_count == 0;
+    if (display_api_valid() && I->display_active < I->display_count)
+        selected = I->display_active;
+    if (g_display_choice) {
+        if (win)
+            IIntuition->SetGadgetAttrs((struct Gadget *)g_display_choice, win, NULL,
+                CHOOSER_LabelArray, display_choices, CHOOSER_Selected, selected,
+                GA_Disabled, disabled, TAG_DONE);
+        else
+            IIntuition->SetAttrs(g_display_choice, CHOOSER_LabelArray, display_choices,
+                CHOOSER_Selected, selected, GA_Disabled, disabled, TAG_DONE);
+    }
+}
+
+static void fill_connectors(void)
+{
+    struct Page *p = &P[PG_CONN];
+    uint32 n = display_api_valid() ? I->display_count : 0;
+    page_begin(p);
+    if (n > RCHIP_DISPLAY_MAX_CONNECTORS) n = RCHIP_DISPLAY_MAX_CONNECTORS;
+    if (!display_api_valid()) {
+        row(p, "Connector data", "driver API too old", "", "", NULL, NULL);
+    } else if (!n) {
+        row(p, "Connectors", "none reported", "", "", NULL, NULL);
+    } else {
+        for (uint32 i = 0; i < n; i++) {
+            const struct RChipDisplayInfo *d = &I->display[i];
+            const char *state = !d->connected ? "not connected" :
+                                !d->edid_valid ? "present; no valid EDID" : "connected";
+            row(p, d->connector[0] ? d->connector : "Unknown",
+                d->monitor[0] ? d->monitor : (d->edid_valid ? "EDID monitor" : "-"),
+                state, d->active ? "YES" : "", NULL, NULL);
+        }
+    }
+    page_end(p, PG_CONN);
+}
+
+static void update_display_controls(void)
+{
+    BOOL ready = display_api_valid() && I->display_control_ready && !display_waiting;
+    if (g_display_choice) {
+        if (win) IIntuition->SetGadgetAttrs((struct Gadget *)g_display_choice, win, NULL,
+            GA_Disabled, !display_api_valid() || I->display_count == 0, TAG_DONE);
+        else IIntuition->SetAttrs(g_display_choice,
+            GA_Disabled, !display_api_valid() || I->display_count == 0, TAG_DONE);
+    }
+    if (g_display_apply) {
+        if (win) IIntuition->SetGadgetAttrs((struct Gadget *)g_display_apply, win, NULL,
+                                             GA_Disabled, !ready, TAG_DONE);
+        else IIntuition->SetAttrs(g_display_apply, GA_Disabled, !ready, TAG_DONE);
+    }
+    if (g_display_refresh) {
+        if (win) IIntuition->SetGadgetAttrs((struct Gadget *)g_display_refresh, win, NULL,
+                                             GA_Disabled, !ready, TAG_DONE);
+        else IIntuition->SetAttrs(g_display_refresh, GA_Disabled, !ready, TAG_DONE);
+    }
+}
+
+static void submit_display_request(uint32 request)
+{
+    struct RChipInfo *rw = (struct RChipInfo *)I;
+    if (!display_api_valid() || !rw->display_control_ready) {
+        struct EasyStruct es = { sizeof(struct EasyStruct), 0, "Radeon Info",
+            "The display-control worker is not available in the active chip driver.", "OK", NULL, NULL };
+        IIntuition->EasyRequestArgs(win, &es, NULL, NULL);
+        return;
+    }
+    if (display_waiting || rw->display_request) return;
+    rw->display_result = RCHIP_DISPLAY_RESULT_PENDING;
+    __asm__ volatile("sync" ::: "memory");
+    rw->display_request = request;
+    display_waiting = TRUE;
+    update_display_controls();
+}
+
+static void display_request_complete(void)
+{
+    uint32 result;
+    if (!display_waiting || !display_api_valid()) return;
+    result = I->display_result;
+    if (result == RCHIP_DISPLAY_RESULT_PENDING) return;
+    display_waiting = FALSE;
+    if (result == RCHIP_DISPLAY_RESULT_OK) {
+        struct EasyStruct es = { sizeof(struct EasyStruct), 0, "Radeon Info",
+            "Display request completed.", "OK", NULL, NULL };
+        IIntuition->EasyRequestArgs(win, &es, NULL, NULL);
+    } else {
+        struct EasyStruct es = { sizeof(struct EasyStruct), 0, "Radeon Info",
+            result == RCHIP_DISPLAY_RESULT_NO_MODE
+                ? "The selected monitor does not support the current Workbench resolution. The previous output was restored."
+                : "The display request failed. The previous output should remain active.",
+            "OK", NULL, NULL };
+        IIntuition->EasyRequestArgs(win, &es, NULL, NULL);
+    }
+    display_generation_seen = 0xffffffffu;
+    update_display_controls();
+}
+
+/* FAST reboot keeps loaded kernel modules resident.  RadeonBoard therefore
+ * verifies/reinstalls its PCIGraphics hooks and radeon.chip rebinds the new
+ * BoardInfo to the existing GPU runtime, rings and worker tasks.  Both
+ * reboot commands run asynchronously with private NIL: handles so RadeonInfo
+ * exits before DOS inhibits volumes. */
+static void request_reboot(BOOL warm, BOOL *done)
+{
+    struct EasyStruct confirm = { sizeof(struct EasyStruct), 0, "Radeon Info",
+        warm
+          ? "Warm Reboot restarts AmigaOS while retaining the loaded kernel modules. The Radeon driver will reuse its resident GPU runtime and rebind the new graphics.library BoardInfo.\nSave all work before continuing."
+          : "Cold Reboot will perform a full system restart.\nSave all work before continuing.",
+        "Restart|Cancel", NULL, NULL };
+    struct TagItem tags[4];
+    BPTR nil_in = 0, nil_out = 0;
+    LONG result;
+
+    if (IIntuition->EasyRequestArgs(win, &confirm, NULL, NULL) != 1)
+        return;
+
+    nil_in = IDOS->Open("NIL:", MODE_OLDFILE);
+    nil_out = IDOS->Open("NIL:", MODE_NEWFILE);
+    if (!nil_in || !nil_out) {
+        if (nil_in) IDOS->Close(nil_in);
+        if (nil_out) IDOS->Close(nil_out);
+        {
+            struct EasyStruct es = { sizeof(struct EasyStruct), 0, "Radeon Info",
+                "Could not open private NIL: streams for the reboot command.", "OK", NULL, NULL };
+            IIntuition->EasyRequestArgs(win, &es, NULL, NULL);
+        }
+        return;
+    }
+
+    tags[0].ti_Tag = SYS_Input;       tags[0].ti_Data = (Tag)nil_in;
+    tags[1].ti_Tag = SYS_Output;      tags[1].ti_Data = (Tag)nil_out;
+    /* The OS4 SDK used by the target build has no SYS_ErrorOutput tag.
+     * Only pass supported DOS tags; do not allocate an unused error stream. */
+    tags[2].ti_Tag = SYS_Asynch;      tags[2].ti_Data = TRUE;
+    tags[3].ti_Tag = TAG_DONE;        tags[3].ti_Data = 0;
+    result = IDOS->SystemTagList(warm ? "Reboot FAST SYNC" : "Reboot SYNC", tags);
+    if (result < 0) {
+        IDOS->Close(nil_in);
+        IDOS->Close(nil_out);
+        {
+            char msg[128];
+            struct EasyStruct es = { sizeof(struct EasyStruct), 0, "Radeon Info", msg, "OK", NULL, NULL };
+            snprintf(msg, sizeof(msg), "Could not start the reboot command (result %ld).", (long)result);
+            IIntuition->EasyRequestArgs(win, &es, NULL, NULL);
+        }
+        return;
+    }
+    if (done) *done = TRUE; /* dispose the GUI before volume inhibition */
 }
 
 static void set_gauge(Object *g, uint32 level, const char *text)
@@ -560,8 +864,10 @@ static Object *make_gui(void)
     static const int16 w6[] = { 30, 14, 14, 16, 14, 12 };
     static const char *const dpmc[] = { "DPM level", "Engine", "Memory", "VDDC", "VDDCI", "PCIe" };
     static const int16 wd[] = { 16, 18, 18, 16, 16, 16 };
+    static const char *const connector_cols[] = { "Connector", "Monitor", "Detection", "Active" };
+    static const int16 connector_weights[] = { 18, 34, 30, 10 };
     static CONST_STRPTR tab_labels[] = {
-        "Card", "Clocks & voltages", "Sensors", "Memory & Mesa", "Display", NULL
+        "Card", "Clocks & voltages", "Sensors", "Memory & RM", "Display", "System", NULL
     };
 
     Object *lb_card = make_lb(PG_CARD, 2, two, w2);
@@ -571,7 +877,8 @@ static Object *make_gui(void)
     Object *lb_sens = make_lb(PG_SENS, 2, two, w2);
     Object *lb_mem = make_lb(PG_MEM, 2, two, w2);
     Object *lb_disp = make_lb(PG_DISP, 2, two, w2);
-    if (!lb_card || !lb_clock || !lb_dpm || !lb_clkdet || !lb_sens || !lb_mem || !lb_disp)
+    Object *lb_conn = make_lb(PG_CONN, 4, connector_cols, connector_weights);
+    if (!lb_card || !lb_clock || !lb_dpm || !lb_clkdet || !lb_sens || !lb_mem || !lb_disp || !lb_conn)
         return NULL;
 
     Object *pg_clock = VLayoutObject,
@@ -610,7 +917,7 @@ static Object *make_gui(void)
                 FUELGAUGE_Min, 0, FUELGAUGE_Max, 100, FUELGAUGE_Level, 0,
                 FUELGAUGE_Percent, TRUE, FUELGAUGE_Ticks, 10,
             End,
-            CHILD_Label, LabelObject, LABEL_Text, "GPU load", End,
+            CHILD_Label, LabelObject, LABEL_Text, "GPU load (sampled)", End,
             LAYOUT_AddChild, g_temp = FuelGaugeObject,
                 GA_ID, GID_TEMP,
                 FUELGAUGE_Min, 0, FUELGAUGE_Max, 110, FUELGAUGE_Level, 0,
@@ -623,10 +930,68 @@ static Object *make_gui(void)
                 FUELGAUGE_Min, 0, FUELGAUGE_Max, 100, FUELGAUGE_Level, 0,
                 FUELGAUGE_Percent, TRUE, FUELGAUGE_Ticks, 10,
             End,
-            CHILD_Label, LabelObject, LABEL_Text, "Fan", End,
+            CHILD_Label, LabelObject, LABEL_Text, "Fan PWM", End,
         End,
         CHILD_WeightedHeight, 0,
         LAYOUT_AddChild, lb_sens,
+    End;
+
+    Object *pg_disp = VLayoutObject,
+        LAYOUT_AddChild, lb_disp,
+        CHILD_WeightedHeight, 0,
+        LAYOUT_AddChild, lb_conn,
+        CHILD_WeightedHeight, 1,
+        LAYOUT_AddChild, HLayoutObject,
+            LAYOUT_AddChild, g_display_choice = ChooserObject,
+                GA_ID, GID_DISPLAY_CHOICE,
+                GA_RelVerify, TRUE,
+                CHOOSER_LabelArray, display_choices,
+                CHOOSER_Selected, display_api_valid() && I->display_active < I->display_count ? I->display_active : 0,
+                GA_Disabled, !display_api_valid() || I->display_count == 0,
+            End,
+            CHILD_Label, LabelObject, LABEL_Text, "Output", End,
+            CHILD_WeightedWidth, 1,
+            LAYOUT_AddChild, ButtonObject,
+                GA_ID, GID_DISPLAY_APPLY,
+                GA_RelVerify, TRUE,
+                GA_Text, "Switch",
+                GA_Disabled, !display_api_valid() || !I->display_control_ready,
+            End,
+            CHILD_WeightedWidth, 0,
+            CHILD_WeightedHeight, 0,
+            LAYOUT_AddChild, ButtonObject,
+                GA_ID, GID_DISPLAY_REFRESH,
+                GA_RelVerify, TRUE,
+                GA_Text, "Rescan",
+                GA_Disabled, !display_api_valid() || !I->display_control_ready,
+            End,
+            CHILD_WeightedWidth, 0,
+            CHILD_WeightedHeight, 0,
+        End,
+    End;
+
+    Object *pg_system = VLayoutObject,
+        LAYOUT_AddChild, VLayoutObject,
+            LAYOUT_BevelStyle, BVS_GROUP,
+            LAYOUT_Label, "AmigaOS system restart",
+            LAYOUT_AddChild, LabelObject,
+                LABEL_Text, "Warm Reboot restarts AmigaOS with the same kernel modules. RadeonBoard verifies/reinstalls its hooks and radeon.chip rebinds the new BoardInfo to the resident GPU runtime.",
+            End,
+            LAYOUT_AddChild, ButtonObject,
+                GA_ID, GID_SYSTEM_WARM,
+                GA_RelVerify, TRUE,
+                GA_Text, "Warm Reboot",
+            End,
+            LAYOUT_AddChild, LabelObject,
+                LABEL_Text, "Cold Reboot performs a full system restart. RadeonInfo exits before the reboot command syncs volumes; it does not power off the QEMU host.",
+            End,
+            LAYOUT_AddChild, ButtonObject,
+                GA_ID, GID_SYSTEM_COLD,
+                GA_RelVerify, TRUE,
+                GA_Text, "Cold Reboot",
+            End,
+        End,
+        CHILD_WeightedHeight, 0,
     End;
 
     tabs = ClickTabObject,
@@ -639,7 +1004,8 @@ static Object *make_gui(void)
             PAGE_Add, pg_clock,
             PAGE_Add, pg_sens,
             PAGE_Add, lb_mem,
-            PAGE_Add, lb_disp,
+            PAGE_Add, pg_disp,
+            PAGE_Add, pg_system,
         End,
     End;
     if (!tabs)
@@ -647,14 +1013,14 @@ static Object *make_gui(void)
 
     Object *w = WindowObject,
         WA_Title, "Radeon Info",
-        WA_ScreenTitle, "RadeonInfo 0.60f -- radeon.chip",
+        WA_ScreenTitle, rchip_info_module(I),
         WA_DragBar, TRUE,
         WA_CloseGadget, TRUE,
         WA_SizeGadget, TRUE,
         WA_DepthGadget, TRUE,
         WA_Activate, TRUE,
-        WA_InnerWidth, 680,
-        WA_InnerHeight, 460,
+        WA_InnerWidth, 760,
+        WA_InnerHeight, 520,
         WINDOW_Position, WPOS_CENTERSCREEN,
         WINDOW_ParentGroup, VLayoutObject,
             LAYOUT_SpaceOuter, TRUE,
@@ -673,17 +1039,19 @@ int main(void)
     BOOL timer_open = FALSE, timer_busy = FALSE;
 
     I = (const struct RChipInfo *)IExec->FindNamedMemory(RCHIP_INFO_SPACE, RCHIP_INFO_NAME);
-    if (!I || I->magic != RCHIP_INFO_MAGIC || I->version != RCHIP_INFO_VERSION ||
-        I->size != sizeof(struct RChipInfo)) {
+    if (!rchip_info_valid(I)) {
         struct EasyStruct es = { sizeof(struct EasyStruct), 0, "Radeon Info",
-            I ? "The data of radeon.chip has another version.\n"
-                "RadeonInfo and radeon.chip must be from the same release."
-              : "radeon.chip is not running\n(no \"radeon.chip.info\" block found).",
+            I ? "The Radeon-Skeleton info block has another version.\n"
+                "Install matching RadeonInfo and chip modules."
+              : "No Radeon-Skeleton chip is active\n(no shared driver info block found).",
             "OK", NULL, NULL };
         IIntuition->EasyRequestArgs(NULL, &es, NULL, NULL);
         return 5;
     }
+    __asm__ volatile("sync" ::: "memory");
 
+    scan_libraries();
+    build_display_choices();
     tport = (struct MsgPort *)IExec->AllocSysObjectTags(ASOT_PORT, TAG_DONE);
     if (tport)
         treq = (struct TimeRequest *)IExec->AllocSysObjectTags(ASOT_IOREQUEST,
@@ -706,9 +1074,11 @@ int main(void)
     uint32 live_sclk = sclk_khz();
     fill_card();
     fill_clock(live_sclk);
-    fill_sens(live_sclk, temperature(), fan_percent(), 0, FALSE);
+    fill_sens(live_sclk, temperature(), fan_percent(), 0, FALSE, NULL);
     fill_mem();
     fill_disp();
+    fill_connectors();
+    display_generation_seen = display_api_valid() ? I->display_generation : 0;
 
     win = RA_OpenWindow(win_obj);
     if (!win) {
@@ -716,16 +1086,20 @@ int main(void)
         rc = 10;
         goto out;
     }
+    refresh_display_chooser();
+    update_display_controls();
 
     uint32 sigwin = 0;
     IIntuition->GetAttr(WINDOW_SigMask, win_obj, &sigwin);
     uint32 sigtim = 1UL << tport->mp_SigBit;
-    uint32 samples = 0, busy = 0;
+    struct radeon_load_sample ls={0};
+    BOOL ni=!strcmp(I->chip,"cayman");
+    uint32 period=ni?5000u:50000u, report_ticks=ni?200u:20u;
     BOOL done = FALSE;
 
     treq->Request.io_Command = TR_ADDREQUEST;
     treq->Time.Seconds = 0;
-    treq->Time.Microseconds = 50000;
+    treq->Time.Microseconds = period;
     IExec->SendIO((struct IORequest *)treq);
     timer_busy = TRUE;
 
@@ -736,32 +1110,39 @@ int main(void)
         if (got & sigtim) {
             IExec->WaitIO((struct IORequest *)treq);
             timer_busy = FALSE;
-            uint32 g = rreg(GRBM_STATUS);
-            if (g != 0xFFFFFFFFu) {
-                samples++;
-                if (g & 0x80000000u) busy++;
-            }
+            radeon_load_add(&ls,rreg(GRBM_STATUS),ni?rreg(0xc114):0xffffffffu);
             static uint32 ticks;
-            if (++ticks >= 20) {            /* once a second */
+            if (++ticks >= report_ticks) { /* approx once per second */
                 ticks = 0;
-                uint32 load = samples ? busy * 100 / samples : 0;
+                uint32 load = radeon_load_percent(&ls);
                 int temp = temperature(), fan = fan_percent();
                 live_sclk = sclk_khz();
-                set_gauge(g_load, load, NULL);
+                set_gauge(g_load, load, !ls.valid?"n/a":(ni && !ls.busy && ls.movement)?"active; busy not captured":NULL);
                 if (temp >= 0) snprintf(t_temp, sizeof(t_temp), "%d \xb0" "C", temp);
                 else snprintf(t_temp, sizeof(t_temp), "-");
                 set_gauge(g_temp, temp >= 0 ? (uint32)temp : 0, t_temp);
-                set_gauge(g_fan, fan >= 0 ? (uint32)fan : 0, NULL);
+                set_gauge(g_fan, fan >= 0 ? (uint32)fan : 0, fan >= 0 ? NULL : "n/a");
                 fill_clock(live_sclk);
-                fill_sens(live_sclk, temp, fan, load, samples != 0);
+                fill_sens(live_sclk, temp, fan, load, ls.valid != 0, &ls);
                 fill_mem();
                 fill_disp();
-                samples = busy = 0;
+                if (display_api_valid()) {
+                    if (I->display_generation != display_generation_seen) {
+                        __asm__ volatile("sync" ::: "memory");
+                        display_generation_seen = I->display_generation;
+                        fill_connectors();
+                        build_display_choices();
+                        refresh_display_chooser();
+                    }
+                    display_request_complete();
+                    update_display_controls();
+                }
+                radeon_load_clear(&ls);
             }
             if (!done) {
                 treq->Request.io_Command = TR_ADDREQUEST;
                 treq->Time.Seconds = 0;
-                treq->Time.Microseconds = 50000;
+                treq->Time.Microseconds = period;
                 IExec->SendIO((struct IORequest *)treq);
                 timer_busy = TRUE;
             }
@@ -796,6 +1177,22 @@ int main(void)
                                 "Could not save ENVARC:radeon.chip/dpm_level.", "OK", NULL, NULL };
                             IIntuition->EasyRequestArgs(win, &es, NULL, NULL);
                         }
+                    } else if ((result & WMHI_GADGETMASK) == GID_DISPLAY_APPLY) {
+                        uint32 c = 0;
+                        IIntuition->GetAttr(CHOOSER_Selected, g_display_choice, &c);
+                        if (display_api_valid() && c < I->display_count && I->display[c].connected && I->display[c].edid_valid)
+                            submit_display_request(c + 1);
+                        else {
+                            struct EasyStruct es = { sizeof(struct EasyStruct), 0, "Radeon Info",
+                                "Select a connected monitor with a valid EDID first.", "OK", NULL, NULL };
+                            IIntuition->EasyRequestArgs(win, &es, NULL, NULL);
+                        }
+                    } else if ((result & WMHI_GADGETMASK) == GID_DISPLAY_REFRESH) {
+                        submit_display_request(RCHIP_DISPLAY_REQ_REFRESH);
+                    } else if ((result & WMHI_GADGETMASK) == GID_SYSTEM_WARM) {
+                        request_reboot(TRUE, &done);
+                    } else if ((result & WMHI_GADGETMASK) == GID_SYSTEM_COLD) {
+                        request_reboot(FALSE, &done);
                     }
                     break;
                 }

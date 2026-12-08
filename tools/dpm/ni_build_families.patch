@@ -1,0 +1,129 @@
+--- a/lx_ni_dpm.c
++++ b/lx_ni_dpm.c
+@@ -33,6 +33,7 @@
+ #include "rv770.h"
+ #include "radeon.h"
+ #include "radeon_asic.h"
++#include "radeon/radeon_build_family.h"
+ 
+ #define MC_CG_ARB_FREQ_F0           0x0a
+ #define MC_CG_ARB_FREQ_F1           0x0b
+@@ -41,6 +42,7 @@
+ 
+ #define SMC_RAM_END 0xC000
+ 
++#if RAD_BUILD_NI
+ static const struct ni_cac_weights cac_weights_cayman_xt =
+ {
+ 	0x15,
+@@ -723,6 +725,8 @@
+ 
+ extern int ni_mc_load_microcode(struct radeon_device *rdev);
+ 
++#endif
++
+ struct ni_power_info *ni_get_pi(struct radeon_device *rdev)
+ {
+ 	struct ni_power_info *pi = rdev->pm.dpm.priv;
+@@ -737,6 +741,7 @@
+ 	return ps;
+ }
+ 
++#if RAD_BUILD_NI
+ static void ni_calculate_leakage_for_v_and_t_formula(const struct ni_leakage_coeffients *coeff,
+ 						     u16 v, s32 t,
+ 						     u32 ileakage,
+@@ -768,6 +773,8 @@
+ 	ni_calculate_leakage_for_v_and_t_formula(coeff, v, t, i_leakage, leakage);
+ }
+ 
++#endif
++
+ bool ni_dpm_vblank_too_short(struct radeon_device *rdev)
+ {
+ 	struct rv7xx_power_info *pi = rv770_get_pi(rdev);
+@@ -782,6 +789,7 @@
+ 
+ }
+ 
++#if RAD_BUILD_NI
+ static void ni_apply_state_adjust_rules(struct radeon_device *rdev,
+ 					struct radeon_ps *rps)
+ {
+@@ -1520,6 +1528,8 @@
+ 	return 0;
+ }
+ 
++#endif
++
+ int ni_copy_and_switch_arb_sets(struct radeon_device *rdev,
+ 				u32 arb_freq_src, u32 arb_freq_dest)
+ {
+@@ -1585,6 +1595,7 @@
+ 	return 0;
+ }
+ 
++#if RAD_BUILD_NI
+ static int ni_init_arb_table_index(struct radeon_device *rdev)
+ {
+ 	struct rv7xx_power_info *pi = rv770_get_pi(rdev);
+@@ -3524,6 +3535,8 @@
+ 		WREG32_P(GENERAL_PWRMGT, 0, ~ENABLE_GEN2PCIE);
+ }
+ 
++#endif
++
+ void ni_set_uvd_clock_before_set_eng_clock(struct radeon_device *rdev,
+ 					   struct radeon_ps *new_ps,
+ 					   struct radeon_ps *old_ps)
+@@ -3560,6 +3573,7 @@
+ 	radeon_set_uvd_clocks(rdev, new_ps->vclk, new_ps->dclk);
+ }
+ 
++#if RAD_BUILD_NI
+ void ni_dpm_setup_asic(struct radeon_device *rdev)
+ {
+ 	struct evergreen_power_info *eg_pi = evergreen_get_pi(rdev);
+@@ -3577,6 +3591,8 @@
+ 	rv770_enable_acpi_pm(rdev);
+ }
+ 
++#endif
++
+ void ni_update_current_ps(struct radeon_device *rdev,
+ 			  struct radeon_ps *rps)
+ {
+@@ -3601,6 +3617,7 @@
+ 	eg_pi->requested_rps.ps_priv = &ni_pi->requested_ps;
+ }
+ 
++#if RAD_BUILD_NI
+ int ni_dpm_enable(struct radeon_device *rdev)
+ {
+ 	struct rv7xx_power_info *pi = rv770_get_pi(rdev);
+@@ -4328,6 +4345,8 @@
+ 	r600_free_extended_power_table(rdev);
+ }
+ 
++#endif
++
+ void ni_dpm_print_power_state(struct radeon_device *rdev,
+ 			      struct radeon_ps *rps)
+ {
+@@ -4350,6 +4369,7 @@
+ 	r600_dpm_print_ps_status(rdev, rps);
+ }
+ 
++#if RAD_BUILD_NI
+ void ni_dpm_debugfs_print_current_performance_level(struct radeon_device *rdev,
+ 						    struct seq_file *m)
+ {
+@@ -4407,6 +4427,8 @@
+ 	}
+ }
+ 
++#endif
++
+ u32 ni_dpm_get_sclk(struct radeon_device *rdev, bool low)
+ {
+ 	struct evergreen_power_info *eg_pi = evergreen_get_pi(rdev);

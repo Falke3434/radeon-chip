@@ -10,8 +10,10 @@ through an Exec resource:
 | `RadeonHD_RM.resource` | RadeonHD.chip 5.20 | v3 |
 | `RadeonHD_RM.resource` | RadeonHD.chip 3.7 | v1 (no GART path, slow according to the README) |
 
-If radeon.chip offers a compatible `RadeonHD_RM.resource`, that
-mesa.library runs on radeon.chip without changing Mesa. This file collects
+For supported SI GPUs, a compatible `RadeonHD_RM.resource` enables that
+mesa.library backend. Cayman (chipset 61) needs Gallium r600 plus an AmigaOS
+winsys; the radeonsi backend cannot run VLIW4. The RM interface is not
+by itself proof of OpenGL support. This file collects
 what is known; everything marked *(disassembly)* comes from the binaries
 (mesa.library from the archive, RadeonHD.chip 3.7) and still has to be
 confirmed by `radeon_probe --gfx` (stage 0) under RadeonHD.chip.

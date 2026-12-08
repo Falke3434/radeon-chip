@@ -1,0 +1,49 @@
+--- a/lx_ni_dpm.c
++++ b/lx_ni_dpm.c
+@@ -32,6 +32,7 @@
+ #include "r600_dpm.h"
+ #include "rv770.h"
+ #include "radeon.h"
++#include "radeon/radeon_ni_clock.h"
+ #include "radeon_asic.h"
+ #include "radeon/radeon_build_family.h"
+ 
+@@ -2038,7 +2039,6 @@
+ 	u32 spll_func_cntl_4 = ni_pi->clock_registers.cg_spll_func_cntl_4;
+ 	u32 cg_spll_spread_spectrum = ni_pi->clock_registers.cg_spll_spread_spectrum;
+ 	u32 cg_spll_spread_spectrum_2 = ni_pi->clock_registers.cg_spll_spread_spectrum_2;
+-	u64 tmp;
+ 	u32 reference_clock = rdev->clock.spll.reference_freq;
+ 	u32 reference_divider;
+ 	u32 fbdiv;
+@@ -2052,9 +2052,10 @@
+ 	reference_divider = 1 + dividers.ref_div;
+ 
+ 
+-	tmp = (u64) engine_clock * reference_divider * dividers.post_div * 16834;
+-	do_div(tmp, reference_clock);
+-	fbdiv = (u32) tmp;
++	/* Correct 14-bit fixed point; upstream typo 16834 overclocked by 2.75%. */
++	if (!radeon_ni_fbdiv(engine_clock, reference_clock, reference_divider,
++	                     dividers.post_div, &fbdiv))
++		return -EINVAL;
+ 
+ 	spll_func_cntl &= ~(SPLL_PDIV_A_MASK | SPLL_REF_DIV_MASK);
+ 	spll_func_cntl |= SPLL_REF_DIV(dividers.ref_div);
+@@ -2287,8 +2288,14 @@
+ 		}
+ 	}
+ 
+-	dll_speed = rv740_get_dll_speed(pi->mem_gddr5,
+-					memory_clock);
++	if (pi->mem_gddr5 && radeon_ni_gddr5_dll_saturated(memory_clock)) {
++		/* Same maximum code as the legacy helper, without treating its
++		 * documented saturation as a missing BIOS timing record. */
++		dll_speed = 0x0f;
++		DRM_DEBUG_KMS("NI GDDR5 DLL: %u MHz, maximum DLL code 0x0f (legacy table saturation)\n",
++		              memory_clock / 100);
++	} else
++		dll_speed = rv740_get_dll_speed(pi->mem_gddr5, memory_clock);
+ 
+ 	mclk_pwrmgt_cntl &= ~DLL_SPEED_MASK;
+ 	mclk_pwrmgt_cntl |= DLL_SPEED(dll_speed);

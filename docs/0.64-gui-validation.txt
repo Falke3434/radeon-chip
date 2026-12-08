@@ -1,0 +1,50 @@
+Radeon-Skeleton 0.64 -- RadeonInfo System / Display controls
+============================================================
+
+Implemented in the existing 0.64 source tree. Public release number remains
+0.64; intermediate fixes do not change the public version.
+
+GUI
+---
+- System page: Warm and Cold Reboot launch DOS SystemTagList asynchronously
+  with private NIL: input/output streams. FAST uses reset preparation and fresh OS-object acquisition.
+  Remove the unsupported SYS_ErrorOutput tag from the GUI after target build
+  feedback; no unused third stream is opened.
+- Display page: Switch and Rescan have zero weighted width/height and the
+  chooser receives the remaining row width.
+- Display page: connector list, EDID monitor name / manufacturer-product
+  fallback, connected/EDID state, active output, rescan and output chooser.
+- Display requests are written to the appended shared info-block request
+  fields. Hardware work stays in the chip driver.
+
+Driver
+------
+- KMS probes the AtomBIOS connector inventory, HPD and DDC/AUX EDID while
+  preserving the active connector/CRTC state.
+- Manual selection re-probes the target, hands off the encoder, validates
+  that the current Workbench resolution exists in the target EDID mode list,
+  commits the route, and restores scanout/cursor/DPM/audio state.
+- Failed target probing, unsupported resolution or failed modeset restores
+  the previous connector and timing.
+- The existing DPM monitor task also services display requests every 100 ms;
+  no second permanent worker task was added.
+- Shared info-block ABI is version 7. Version 6 and earlier layouts remain
+  accepted for read-only RadeonInfo operation; display controls require v7.
+
+Validation performed in the development container
+--------------------------------------------------
+- make -f Makefile.radeon hostcheck ATOM=1: PASS
+- make -f Makefile.radeon hostcheck-test ATOM=1: PASS
+- make -f Makefile.radeon hostcheck-families: PASS (ALL, NI, SI, CIK)
+- make -n -f Makefile.radeon chip-ni BUILD=build/064-gui: PASS
+- Shared info-block v6/v7 compatibility checks: PASS
+- KMS source compiles in the host-check configuration with and without ATOM: PASS
+
+Target validation
+-----------------
+- Supplied PPC build 06.12.2026: NI/SI/CIK linked; RadeonInfo failed on
+  SYS_ErrorOutput. After its removal the user confirmed the GUI and buttons.
+- FAST still failed (ISI during resident entry); fresh-initialization fix
+  needs new QEMU/VFIO verification. Cold Reboot is not confirmed here.
+- Manual monitor switching was confirmed by the Cayman tester.
+  Single-output selection requires valid EDID and the current resolution.

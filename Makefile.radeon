@@ -1,7 +1,11 @@
 # ---------------------------------------------------------------------------
 # Makefile.radeon -- radeon.chip and the radeon_probe tool
 #
-#   make -f Makefile.radeon chip        cross-build build/radeon/radeon.chip
+#   make -f Makefile.radeon chip GPU=NI  build/radeon/radeon_ni.chip
+#   make -f Makefile.radeon chip GPU=SI  build/radeon/radeon_si.chip
+#   make -f Makefile.radeon chip GPU=CIK build/radeon/radeon_cik.chip
+#   make -f Makefile.radeon chip-families build all three separate modules
+#   make -f Makefile.radeon chip GPU=ALL cross-build build/radeon/radeon.chip
 #                                       (always with atom.c)
 #   make -f Makefile.radeon hostcheck   C syntax/type check with the host gcc
 #                                       (uses tools/hostcheck/shim, no SDK)
@@ -30,9 +34,31 @@
 # Plain "=" on purpose: make predefines CC as "cc", so "CC ?= ..." would
 # never take effect.  Override on the command line if needed.
 CC       = ppc-amigaos-gcc
+STRIP    = ppc-amigaos-strip
 HOSTCC  ?= gcc
 TEST_RUN ?=
 BUILD    = build/radeon
+
+# Independent, coexisting family-specific Resident/library names.
+# The tools are intentionally universal (no family macro in CFLAGS).
+GPU_EXPLICIT := $(if $(filter undefined,$(origin GPU)),0,1)
+GPU ?= ALL
+ifeq ($(GPU),NI)
+CHIP_FILE = radeon_ni.chip
+GPU_FLAGS = -DRADEON_BUILD_NI
+else ifeq ($(GPU),SI)
+CHIP_FILE = radeon_si.chip
+GPU_FLAGS = -DRADEON_BUILD_SI
+else ifeq ($(GPU),CIK)
+CHIP_FILE = radeon_cik.chip
+GPU_FLAGS = -DRADEON_BUILD_CIK
+else ifeq ($(GPU),ALL)
+CHIP_FILE = radeon.chip
+GPU_FLAGS =
+else
+$(error Unknown GPU=$(GPU); use NI, SI, CIK or ALL)
+endif
+FAMILY_HEADER = include/radeon/radeon_version.h include/radeon/radeon_build_family.h include/radeon/radeon_module.h include/rchip/rchip_info.h include/radeon/radeon_telemetry.h include/radeon/radeon_dce5_route.h include/radeon/radeon_hw.h include/rchip/rchip.h
 
 # Hardware half, shared by radeon.chip and radeon_probe
 RAD_CORE = src/radeon/radeon_mem.c \
@@ -93,6 +119,7 @@ RCHIP_SRC   = src/rchip/rchip_lib.c \
               src/rchip/rchip_bridge.c \
               src/rchip/rchip_audio.c \
               src/radeon/radeon_si_gfx.c \
+              src/radeon/radeon_cayman.c \
               src/radeon/radeon_si_gart.c \
               src/radeon/radeon_klibc.c \
               $(RAD_CORE)
@@ -105,65 +132,112 @@ RCHIP_DPM_SRC = third_party/radeon/dpm/si_dpm.c \
               third_party/radeon/dpm/si_smc.c \
               $(wildcard src/radeon/dpm/lx_*.c) \
               src/radeon/radeon_si_dpm_glue.c
+ifeq ($(GPU),NI)
+# NI uses shared pre-GCN Linux helpers but not the SI-specific SMC/RLC/DPM.
+RCHIP_DPM_SRC := $(filter-out %/si_dpm.c %/si_smc.c %/lx_si.c %/lx_r300.c %/lx_radeon_ucode.c %/lx_radeon_uvd.c %/lx_vce_v1_0.c,$(RCHIP_DPM_SRC))
+else ifeq ($(GPU),SI)
+RCHIP_DPM_SRC := $(filter-out %/lx_cypress_dpm.c %/lx_rv740_dpm.c,$(RCHIP_DPM_SRC))
+else ifeq ($(GPU),CIK)
+# No native CIK DPM or graphics command processor in this release. Keep the
+# existing basic display path; do not link SI/NI DPM and firmware.
+RCHIP_DPM_SRC :=
+RCHIP_SRC += src/radeon/radeon_dpm_disabled.c
+endif
 RCHIP_DPM_OBJ = $(patsubst %.c,$(RCHIP_BUILD)/dpm/%.o,$(notdir $(RCHIP_DPM_SRC)))
 RCHIP_DPM_CFLAGS = $(RCHIP_BASE) -I./third_party/radeon/dpm/shim -I./third_party/radeon/dpm \
               -I./third_party/radeon -I./third_party/atom -I./third_party/atom/shim \
               -DRADEON_CHIP -DRADEON_HAVE_ATOM -include radeon/radeon_kpi.h
-RCHIP_BUILD = $(BUILD)/chip
+RCHIP_BUILD = $(BUILD)/chip/$(GPU)
 RCHIP_OBJ   = $(patsubst src/%.c,$(RCHIP_BUILD)/%.o,$(RCHIP_SRC)) \
               $(RCHIP_BUILD)/atom.o $(RCHIP_DPM_OBJ)
-RCHIP_BASE  = -O2 -Wall -I./include -fno-tree-loop-distribute-patterns \
+RCHIP_BASE  = $(GPU_FLAGS) -O2 -Wall -I./include -fno-tree-loop-distribute-patterns \
               -mcrt=newlib -D__NOLIBBASE__ -D__NOGLOBALIFACE__
-RCHIP_CFLAGS = $(RCHIP_BASE) -I./third_party/atom -I./third_party/atom/shim -I./third_party/radeon \
+# 0=stable polling; 1=isolated hardware test; 2=experimental P96 delivery.
+CAYMAN_IRQ_MODE ?= 0
+# Independent opt-out for new mask shader and crop tests; use a fresh BUILD.
+CAYMAN_MASK_SHADER ?= 1
+CAYMAN_PIXEL_SHADER ?= 1
+CAYMAN_SAFE_SYNC ?= 0
+CAYMAN_MEM_TRACE ?= 0
+RCHIP_CFLAGS = $(RCHIP_BASE) -DCAYMAN_IRQ_MODE=$(CAYMAN_IRQ_MODE) -DCAYMAN_MASK_SHADER=$(CAYMAN_MASK_SHADER) -DCAYMAN_PIXEL_SHADER=$(CAYMAN_PIXEL_SHADER) -DCAYMAN_SAFE_SYNC=$(CAYMAN_SAFE_SYNC) -DCAYMAN_MEM_TRACE=$(CAYMAN_MEM_TRACE) -I./third_party/atom -I./third_party/atom/shim -I./third_party/radeon \
               -DRADEON_CHIP -DRADEON_HAVE_ATOM
 RCHIP_LDFLAGS = -mcrt=newlib -nostartfiles
 
-chip: $(BUILD)/radeon.chip
+ifeq ($(GPU_EXPLICIT),0)
+chip: chip-families
+else
+chip: $(BUILD)/$(CHIP_FILE)
+endif
 
-$(BUILD)/radeon.chip: $(RCHIP_OBJ)
+# Independent recursive makes also work with -j and never share chip objects.
+chip-families: chip-ni chip-si chip-cik
+chip-ni:
+	$(MAKE) -f Makefile.radeon chip GPU=NI
+chip-si:
+	$(MAKE) -f Makefile.radeon chip GPU=SI
+chip-cik:
+	$(MAKE) -f Makefile.radeon chip GPU=CIK
+
+$(BUILD)/$(CHIP_FILE): $(RCHIP_OBJ) Makefile.radeon
 	$(CC) $(RCHIP_OBJ) -o $@ $(RCHIP_LDFLAGS)
+	# SLB: remove debug sections only; keep Resident, symbols and runtime relocations.
+	$(STRIP) --strip-debug $@ || { rm -f $@; exit 1; }
 
-$(RCHIP_BUILD)/rchip/%.o: src/rchip/%.c
+$(RCHIP_BUILD)/rchip/%.o: src/rchip/%.c $(FAMILY_HEADER) Makefile.radeon
 	@mkdir -p $(dir $@)
 	$(CC) $(RCHIP_CFLAGS) -c $< -o $@
 
-$(RCHIP_BUILD)/radeon/%.o: src/radeon/%.c
+# Shared firmware labels are valid only while the original files are identical.
+# Reject mismatched replacements rather than silently loading the wrong image.
+$(RCHIP_BUILD)/radeon/radeon_si_gfx.o: src/radeon/radeon_si_gfx.c $(wildcard firmware/radeon/*.bin) $(FAMILY_HEADER) Makefile.radeon
+	@mkdir -p $(dir $@)
+ifneq ($(filter $(GPU),ALL SI),)
+	@set -e; for f in pitcairn_pfp pitcairn_me oland_me hainan_me; do \
+	    case $$f in *_pfp) ref=tahiti_pfp;; *_me) ref=tahiti_me;; esac; \
+	    cmp firmware/radeon/$$f.bin firmware/radeon/$$ref.bin; \
+	done; for chip in pitcairn verde oland hainan; do \
+	    cmp firmware/radeon/$${chip}_ce.bin firmware/radeon/tahiti_ce.bin; \
+	done
+endif
+	$(CC) $(RCHIP_CFLAGS) -c $< -o $@
+
+$(RCHIP_BUILD)/radeon/%.o: src/radeon/%.c $(FAMILY_HEADER) Makefile.radeon
 	@mkdir -p $(dir $@)
 	$(CC) $(RCHIP_CFLAGS) -c $< -o $@
 
-$(RCHIP_BUILD)/dpm/%.o: third_party/radeon/dpm/%.c
+$(RCHIP_BUILD)/dpm/%.o: third_party/radeon/dpm/%.c $(FAMILY_HEADER) Makefile.radeon
 	@mkdir -p $(dir $@)
 	$(CC) $(RCHIP_DPM_CFLAGS) -c $< -o $@
 
-$(RCHIP_BUILD)/dpm/%.o: src/radeon/dpm/%.c
+$(RCHIP_BUILD)/dpm/%.o: src/radeon/dpm/%.c $(FAMILY_HEADER) Makefile.radeon
 	@mkdir -p $(dir $@)
 	$(CC) $(RCHIP_DPM_CFLAGS) -c $< -o $@
 
-$(RCHIP_BUILD)/dpm/radeon_si_dpm_glue.o: src/radeon/radeon_si_dpm_glue.c
+$(RCHIP_BUILD)/dpm/radeon_si_dpm_glue.o: src/radeon/radeon_si_dpm_glue.c $(FAMILY_HEADER) Makefile.radeon
 	@mkdir -p $(dir $@)
 	$(CC) $(RCHIP_DPM_CFLAGS) -c $< -o $@
 
-$(RCHIP_BUILD)/atom.o: $(ATOM_SRC)
+$(RCHIP_BUILD)/atom.o: $(ATOM_SRC) $(FAMILY_HEADER) Makefile.radeon
 	@mkdir -p $(dir $@)
 	$(CC) $(RCHIP_CFLAGS) -include radeon/radeon_kpi.h -c $< -o $@
 
-.PHONY: all chip info hostcheck hostcheck-test clean help
+.PHONY: all chip chip-families chip-ni chip-si chip-cik info hostcheck hostcheck-test hostcheck-families chip-dpm-sources clean help
 
 # RadeonInfo: reads the "radeon.chip.info" block and a few registers
 INFO_SRC = src/tools/radeon_info_gui.c
 
 info: $(BUILD)/RadeonInfo
 
-$(BUILD)/RadeonInfo: $(INFO_SRC) include/rchip/rchip_info.h
+$(BUILD)/RadeonInfo: $(INFO_SRC) include/radeon/radeon_version.h include/rchip/rchip_info.h include/radeon/radeon_telemetry.h Makefile.radeon
 	@mkdir -p $(BUILD)
 	$(CC) -O2 -Wall -I./include -mcrt=newlib $(INFO_SRC) -o $@ -lraauto -lauto
 
 all: $(BUILD)/radeon_probe
 
-$(BUILD)/radeon_probe: $(RAD_OBJ) $(ATOM_OBJ) $(TOOL_SRC) $(GFX_SRC)
+$(BUILD)/radeon_probe: $(RAD_OBJ) $(ATOM_OBJ) $(TOOL_SRC) $(GFX_SRC) include/radeon/radeon_version.h include/rchip/rchip_info.h Makefile.radeon
 	$(CC) $(CFLAGS) $(ATOM_FLAGS) $(RAD_OBJ) $(ATOM_OBJ) $(TOOL_SRC) $(GFX_SRC) -o $@ -lauto
 
-$(BUILD)/%.o: src/radeon/%.c
+$(BUILD)/%.o: src/radeon/%.c $(FAMILY_HEADER) Makefile.radeon
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(ATOM_FLAGS) -c $< -o $@
 
@@ -212,6 +286,19 @@ else
 	    -o $(BUILD)/host/test_probe_logic
 endif
 	$(TEST_RUN) $(BUILD)/host/test_probe_logic
+	$(HOSTCC) $(HC_FLAGS) -I./third_party/radeon tools/hostcheck/test_cayman_init.c -o $(BUILD)/host/test_cayman_init
+	$(TEST_RUN) $(BUILD)/host/test_cayman_init
+
+# CI helpers: source list is the actual chip build selection, not a second list.
+chip-dpm-sources:
+	@echo $(RCHIP_DPM_SRC)
+
+hostcheck-families:
+	HOSTCC="$(HOSTCC)" sh tools/hostcheck/test_family_build.sh
+	@set -e; mkdir -p $(BUILD)/host; for gpu in NI SI CIK; do \
+	    $(HOSTCC) $(filter-out -DRADEON_HAVE_ATOM -I./third_party/atom/shim,$(HC_FLAGS)) -DRADEON_BUILD_$$gpu $(RAD_SRC) tools/hostcheck/test_probe_logic.c -o $(BUILD)/host/test_family_$$gpu; \
+	    $(TEST_RUN) $(BUILD)/host/test_family_$$gpu; \
+	done
 
 clean:
 	rm -rf $(BUILD)

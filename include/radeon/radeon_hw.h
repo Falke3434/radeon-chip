@@ -155,6 +155,9 @@ struct RadeonState {
     BOOL   bench;                   /* radeon_probe --bench: CPU read speed of VRAM */
     BOOL   force_post;              /* run ASIC_Init even if the card looks posted */
     uint32 atom_unhandled_io;       /* ATOM accesses we could not serve      */
+    /* Internal Cayman geometry, not part of the published RChipInfo ABI. */
+    uint32 cayman_tile_config, cayman_backend_map, cayman_active_simds;
+    BOOL cayman_tiling_valid;
 };
 
 #define RADEON_CLK_VALID       0x01    /* radeon_atom_raise_clocks ran up to FirmwareInfo */
@@ -162,6 +165,8 @@ struct RadeonState {
 #define RADEON_CLK_VDDC_SET    0x04
 #define RADEON_CLK_VDDCI_SET   0x08
 #define RADEON_CLK_MCLK_RAISED 0x10    /* memory clock changed and the memory test passed */
+#define RADEON_CLK_MCLK_UNSAFE 0x40    /* failed memory clock recovery */
+#define RADEON_CLK_NI_DPM_UNSAFE 0x80  /* NI initialization modified hardware but did not complete */
 #define RADEON_CLK_MC_UCODE    0x20    /* memory controller sequencer running */
 
 /* ---- Logging ----------------------------------------------------------
@@ -171,8 +176,9 @@ struct RadeonState {
  * vsnprintf & co. cannot be used there.  Same format strings either way. */
 extern struct ExecIFace *g_radeon_iexec;            /* radeon_mem.c */
 #ifdef RADEON_CHIP
+#include "radeon/radeon_build_family.h"
 #define DRAD(fmt, ...) do { if (g_radeon_iexec) \
-        g_radeon_iexec->DebugPrintF("[radeon.chip] " fmt "\n", ##__VA_ARGS__); } while (0)
+        g_radeon_iexec->DebugPrintF("[" RAD_BUILD_MODULE "] " fmt "\n", ##__VA_ARGS__); } while (0)
 #else
 void radeon_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 extern BOOL g_radeon_log_stdout;        /* TRUE in shell tools */
@@ -351,16 +357,124 @@ struct radeon_si_live {
 void   radeon_si_live_read(struct RadeonState *rs, uint32 ref_khz, struct radeon_si_live *o);
 /* 0.54: Linux si_mc_load_microcode(): 0 the sequencer was running already,
  * 1 microcode loaded and training done, -1 not possible / training timed out */
+struct RadeonCaymanDisplaySave { uint32 control[6], vga, changed; };
+int radeon_cayman_display_stop(struct RadeonState *, struct RadeonCaymanDisplaySave *);
+void radeon_cayman_display_resume(struct RadeonState *, struct RadeonCaymanDisplaySave *);
+int    radeon_cayman_mrrs(struct RadeonState *rs);
+int    radeon_cayman_mc_aperture(struct RadeonState *rs, uint64 scratch);
+int    radeon_cayman_thermal_enable(struct RadeonState *rs);
+BOOL   radeon_atom_cayman_internal_thermal(struct RadeonState *rs);
+BOOL   radeon_atom_cayman_dpm_preflight(struct RadeonState *rs);
+BOOL   radeon_atom_cayman_boot_clocks_match(struct RadeonState *, uint32, uint32, uint32);
+int    radeon_cayman_gpu_init(struct RadeonState *rs);
+BOOL   radeon_cayman_smc_validate(const uint8 *data, uint32 size);
+BOOL   radeon_atom_cayman_restore_sclk(struct RadeonState *rs);
+int    radeon_cayman_mc_load(struct RadeonState *rs);
+BOOL radeon_cayman_cp_idle(struct RadeonState *);
+BOOL radeon_cayman_cp_copy(struct RadeonState *,uint64,uint64,uint32);
+BOOL radeon_cayman_cp_copy_rows(struct RadeonState *,uint64,uint32,uint64,uint32,uint32,uint32);
+BOOL radeon_si_gart_range(uint64 addr,uint64 bytes);
+BOOL radeon_cayman_client_ib(struct RadeonState *,uint64,uint32,uint32 *);
+BOOL radeon_cayman_seq_done(struct RadeonState *,uint32);
+BOOL radeon_cayman_render_ok(struct RadeonState *);
+BOOL radeon_cayman_cp_init(struct RadeonState *rs, volatile uint32 *cpu, uint64 gpu, uint32 bytes, uint64 wb);
+uint32 radeon_cayman_composite_test(struct RadeonState *, volatile uint32 *, uint64, volatile uint32 *, uint64);
+uint32 radeon_cayman_composite_modes(struct RadeonState *);
+uint32 radeon_cayman_raster_modes(struct RadeonState *);
+uint32 radeon_cayman_raster_test(struct RadeonState *,volatile uint32 *,uint64);
+void radeon_cayman_raster_fast_test(struct RadeonState *,volatile uint32 *,uint64);
+BOOL radeon_cayman_raster_draw(struct RadeonState *,uint64,uint64,uint32,uint32,uint8,BOOL);
+BOOL radeon_cayman_raster_fast(struct RadeonState *);
+BOOL radeon_cayman_raster_sync(struct RadeonState *);
+void radeon_cayman_raster_batch(struct RadeonState *,uint32);
+uint32 radeon_cayman_raster_pending(struct RadeonState *);
+void radeon_cayman_raster_stats(struct RadeonState *,uint32 *,uint32 *,uint32 *);
+BOOL radeon_cayman_raster_direct(struct RadeonState *,uint64,uint32,uint64,uint32,uint32,uint32,uint8,
+                                volatile uint8 *,uint64,uint32,uint64);
+
+uint32 radeon_cayman_pixel_raster_modes(struct RadeonState *);
+int radeon_cayman_pixel_raster(struct RadeonState *,uint64,uint32,uint64,uint32,uint32,uint32,unsigned,uint8,volatile uint8 *,uint64,uint32,uint64);
+BOOL radeon_cayman_pixel_composite_ok(struct RadeonState *,unsigned,unsigned,unsigned,BOOL,unsigned);
+int radeon_cayman_pixel_composite(struct RadeonState *,uint64,uint32,unsigned,uint64,uint32,unsigned,uint32,uint32,unsigned,uint64,BOOL,uint64,uint32,unsigned);
+void radeon_cayman_pixel_stats(struct RadeonState *,uint32 *,uint32 *,uint32 *);
+BOOL radeon_cayman_composite_argb(struct RadeonState *, uint32, BOOL, uint64, uint64, uint64, uint64, uint32, uint32, uint32, uint32, uint32);
+/* Optional native VLIW4 source preparation. Verified independently at boot.
+ * Source and destination are already validated/mapped by the P96 bridge.
+ * Mask, when present, is a CPU-readable ARGB staging texture (not blended by CPU). */
+#define NI_EXT_COLOR  1u
+#define NI_EXT_ALPHA_OVERRIDE 2u
+#define NI_EXT_MASK 4u
+#define NI_EXT_SCALE 8u
+#define NI_EXT_FILTER 16u
+#define NI_EXT_SOLID 32u
+#define NI_EXT_MASK_SCALE 0x100u
+#define NI_EXT_MASK_FILTER 0x200u
+#define NI_EXT_SOLID_MASK 0x400u
+struct RadeonNIComposite {
+    uint64 src, dst, out, temp;
+    volatile uint8 *temp_cpu;
+    uint32 temp_bytes, sp, dp, sw, sh, w, h;
+    uint32 op, features;
+    BOOL keep, solid, override_alpha, bil;
+    float sx, sy, stepx, stepy, color[4]; /* RGBA multipliers (incl. SrcAlpha) */
+    uint32 solid_argb;
+    const uint8 *mask; uint32 mask_pitch, mask_width, mask_height, mask_bpp, mask_alpha;
+    int32 mask_x, mask_y;
+    uint64 mask_gpu; /* optional verified native GPU alpha texture */
+    /* Destination alpha preparation in private VRAM. Modes 1=modulate,
+     * 2=override, 3/4=A8 mask with/without modulation (4=modulated),
+     * 5/6=ARGB mask with/without modulation (6=modulated). */
+    uint32 dest_mode;
+    float dest_alpha;
+    const uint8 *dest_mask;
+    uint32 dest_mask_pitch, dest_mask_bpp, dest_mask_alpha;
+
+};
+int radeon_cayman_composite_mask_direct(struct RadeonState *,const struct RadeonNIComposite *);
+BOOL radeon_cayman_optional95_failed(void);
+void radeon_cayman_mask_stats(struct RadeonState *,uint32 *,uint32 *,uint32 *);
+uint32 radeon_cayman_extended_modes(struct RadeonState *);
+BOOL radeon_cayman_dest_alpha_ok(struct RadeonState *,uint32,uint32);
+uint32 radeon_cayman_native_mask_modes(struct RadeonState *);
+BOOL radeon_cayman_composite_extended(struct RadeonState *,const struct RadeonNIComposite *);
+/* Direct visible composite: 0 not submitted, 1 completed, -1 submitted/failed. */
+int radeon_cayman_composite_visible(struct RadeonState *,uint64,uint32,uint32,uint32,uint64,uint32,uint32,uint32,float,float,float,float,BOOL);
+int radeon_cayman_composite_visible_extended(struct RadeonState *,const struct RadeonNIComposite *);
+/* Native affine triangle lists for opaque destinations. The caller owns
+ * accel_mutex, preflights every triangle and fences a temporary texture
+ * before reusing its storage. One packet can carry up to eight triangles. */
+#define NI_VERTEX_CHUNK 8u
+struct RadeonNIVertexDraw {
+    uint64 src, dst, temp;
+    uint32 sp, dp, sw, sh, dw, dh, x0, y0, x1, y1, temp_bytes, op;
+    BOOL bil, override_alpha;
+    float alpha; /* constant SrcAlpha, 0..1; default 1 */
+};
+uint64 radeon_cayman_vertex_modes(struct RadeonState *);
+BOOL radeon_cayman_vertex_mode_ok(struct RadeonState *,const struct RadeonNIVertexDraw *);
+BOOL radeon_cayman_vertex_prepare(struct RadeonState *,struct RadeonNIVertexDraw *);
+int radeon_cayman_vertex_draw(struct RadeonState *,const struct RadeonNIVertexDraw *,const float *,uint32);
+void radeon_cayman_visible_stats(struct RadeonState *,uint32 *,uint32 *);
+int    radeon_cayman_cp_upload(struct RadeonState *rs);
 int    radeon_si_mc_load_microcode(struct RadeonState *rs);
 void   radeon_report_hw(struct RadeonState *rs);             /* radeon_report.c, tool only */
 BOOL   radeon_atom_ref_clock(struct RadeonState *rs, uint32 *khz);   /* SPLL reference, BIOS only */
 BOOL   radeon_atom_raise_clocks(struct RadeonState *rs);          /* PowerPlay performance level, WRITES */
 BOOL   radeon_atom_sclk_fallback(struct RadeonState *rs);         /* 0.54: back to 850 MHz, WRITES */
+void   radeon_atom_forget(void);
+void   radeon_kms_forget(void);
+void   radeon_si_gfx_forget(void);
+void   radeon_si_gart_forget(void);
 void   radeon_atom_teardown(struct RadeonState *rs);
 
 /* ---- radeon_time.c (PowerPC time base) -------------------------------- */
 BOOL          radeon_time_open(struct ExecIFace *IExec);
 unsigned long radeon_jiffies(void);         /* ms; 0 = no time base         */
+/* A ring counts as hung only when it makes no progress (read pointer or
+ * fence unchanged) for this long -- Linux radeon_ring_test_lockup() with
+ * radeon_lockup_timeout = 10000 ms.  How long the queued work takes as a
+ * whole does not matter: at low DPM clocks a full ring can need seconds. */
+#define RADEON_LOCKUP_MS 10000UL
 uint64 radeon_ticks(void);                  /* time base counter */
 unsigned long radeon_tick_hz(void);         /* ticks per second; 0 = no time base */
 void          radeon_udelay(unsigned long us);
@@ -377,11 +491,36 @@ struct radeon_mode {
     uint32 flags;
 };
 #define RADEON_KMS_MAX_MODES   32
+#define RADEON_KMS_MAX_CONNECTORS 8
+
+enum radeon_connector_type {
+    RADEON_CONN_UNKNOWN = 0, RADEON_CONN_DVII, RADEON_CONN_DVID,
+    RADEON_CONN_VGA, RADEON_CONN_HDMI_A, RADEON_CONN_HDMI_B,
+    RADEON_CONN_DP, RADEON_CONN_EDP, RADEON_CONN_LVDS, RADEON_CONN_TV
+};
+
+/* Snapshot for RadeonInfo.  The connector name and monitor name are copied
+ * out of the AtomBIOS/EDID state; tools never read display registers. */
+struct radeon_connector_info {
+    uint16 conn_id;
+    uint16 manufacturer, product;
+    uint32 max_clock_khz;
+    uint8 type, hpd, connected, edid_valid;
+    uint8 active, digital, is_hdmi, edid_blocks;
+    char connector[16];
+    char monitor[32];
+};
+
 /* Finds the output with a monitor (DDC/AUX EDID) and builds its mode
  * list; reads only, apart from the DDC GPIO pads and DP AUX. */
 BOOL   radeon_kms_init(struct RadeonState *rs, int crtc);
 int    radeon_kms_mode_count(void);
 const struct radeon_mode *radeon_kms_get_mode(int i);
+const struct radeon_mode *radeon_kms_find_mode(uint32 width, uint32 height);
+int    radeon_kms_connector_count(void);
+BOOL   radeon_kms_get_connector_info(int i, struct radeon_connector_info *out);
+BOOL   radeon_kms_refresh_connectors(struct RadeonState *rs);
+BOOL   radeon_kms_select_connector(struct RadeonState *rs, int i);
 /* Programs PLL, CRTC timing and the output for mode m.  THIS WRITES.
  * The scanout surface (address, pitch, viewport) is set by the caller. */
 BOOL   radeon_kms_set_mode(struct RadeonState *rs, const struct radeon_mode *m);
@@ -391,6 +530,7 @@ int    radeon_kms_get_edid(const uint8 **edid);
 BOOL   radeon_kms_mode_valid(const struct radeon_mode *m);
 BOOL   radeon_kms_dpms(struct RadeonState *rs, BOOL on);   /* 0.61: DPMS on / off */
 BOOL   radeon_kms_active(void);                            /* 0.61: a mode of this driver is set */
+void   radeon_kms_cancel_switch(struct RadeonState *rs); /* Abort pending Cayman route */
 BOOL   radeon_kms_hpd_check(struct RadeonState *rs);      /* 0.61: TRUE = output changed */
 int    radeon_kms_dig_encoder(void);                    /* 0.62: DIG of the output, -1 none */
 /* Highest pixel clock of the output with its monitor, kHz (0 = unknown). */

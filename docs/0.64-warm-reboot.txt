@@ -1,0 +1,87 @@
+Radeon 0.64 - FAST / Warm Reboot fresh initialization test
+=========================================================
+Public release remains 0.64. No new release number or information/RM ABI.
+
+Observed failure (serial(2).log, 06.12.2026)
+--------------------------------------------
+Normal boot: PCI device 0x6FF7C39C, both hooks and HardwareInit succeeded.
+Reset: line 3022 reports GART off; line 3037 enters RadeonBoard_ni again.
+Lines 3039-3049: ISI exception in exec.task, instruction fetch in a
+non-executable segment, PC/CTR 0x6FF7C3E0, r3 0x6FF7C39C. The log repeats
+this exception 54 times. No second complete HardwareInit. The previous
+source calls ReadConfigWord via the saved PCI object immediately after
+resident entry. The register values and source strongly implicate that
+stale pointer; the log alone does not establish every reset failure.
+
+Correction
+----------
+- Retain the resident image, not its old Exec heap pointers. Start each
+  RadeonBoard entry by forgetting prior software state without dereferencing
+  or freeing it. Resolve the current expansion.library PCI interface,
+  current PCI device and current PCIGraphics.card interface; verify both
+  hooks. Fresh HardwareInit allocates BoardInfo-related runtime state,
+  GART/RM/fences, KMS/ATOM and background workers through the normal path.
+- The existing Exec AddResetCallback mechanism now prepares the GPU for
+  both reset types: block new drawing/display/DPM/RM submissions, mask the
+  driver's IRQ source, wait for hardware-visible CP/DMA work with a bounded
+  wait, halt CP/DMA and restore GART registers. If engine stop is confirmed,
+  use the existing Linux-derived DPM disable path and check power-control
+  register readback. Do not free OS allocations or wait for tasks/mutexes
+  in reset context. Old tasks are expected to be discarded by Exec; their
+  normal loops observe the reset flag. No forced GPU PCI reset.
+- On a recognized subsequent resident entry, verify Cayman CP/DMA/VM/DPM
+  register state before new GPU initialization. Refuse an unsafe restart
+  instead of overwriting active command or power-management state. SI
+  checks prior DPM enable state and retains its normal initialization path.
+- Existing GUI source and the actual monitor-selection implementation,
+  shaders, firmware and normal drawing algorithms are retained. The usual
+  initial connector selection runs again; no promise of retaining the last
+  manually selected output across a reboot.
+
+Test using QEMU / VFIO HD 6950
+-----------------------------
+1. Build the new 0.64 modules and install the matching radeon_ni.chip.
+2. Fully shut down and start the VM once, so FAST cannot retain the old
+   loaded module. Verify ordinary Workbench and HDMI/DVI selection first.
+3. Close active 3D programs and save work. Open RadeonInfo, select Warm Reboot.
+4. Capture the entire serial log from the reboot request to Workbench.
+   Expected progress markers:
+       reboot: reset callback entered
+       reboot: CP/DMA stop PASS
+       reboot: DPM stop PASS
+       reboot: hardware preparation PASS
+       boot: resident entry 2; discarding previous OS object references
+       boot: acquiring current expansion.library and PCI interface
+       boot: fresh PCI object ...
+       RadeonBoard init SUCCESS -- fresh hooks verified
+       boot: Cayman previous state ...
+       HardwareInit returned 1
+       dpm/control: monitor running
+   Entry count is diagnostic only; the OS may reload the module instead.
+5. If successful, repeat Warm Reboot and check 2D and monitor switching.
+6. Test Cold Reboot separately. Then test SI/Oland on its own target.
+
+Result (serial4.log, 08.12.2026, HD 6950, QEMU/VFIO)
+-----------------------------------------------------
+Five Warm Reboots in a row, each one:
+    reboot: reset callback entered
+    reboot: CP/DMA stop PASS
+    reboot: DPM stop PASS
+    reboot: hardware preparation PASS
+    boot: resident entry 2..6; fresh PCI object ...
+    boot: Cayman previous state CP 14000000 DMA 00002218/00000000
+          VM 00000000/00000000 PM 00007602 GRBM 00003828
+    HardwareInit, mode 640x480, then 1920x1080
+No exception from radeon_ni.chip.  Remaining: the old Workbench picture
+(with a faint green stripe at the bottom) stays on screen until the driver
+sets the first mode; CRTC0 keeps scanning VRAM +0 across the reboot.
+SI/Oland and CIK have not been tested yet.
+
+Limits
+------
+Host syntax/logic/family tests do not compile AmigaOS-specific rchip code or
+exercise Exec reset callback ordering, actual SMC shutdown or worker lifetime.
+If hardware preparation reports incomplete, initialization is refused or
+an exception occurs, capture the complete log and stop repeated FAST tests;
+use the previously working cold-start path. An incomplete callback cannot
+cancel the OS reboot. Proven on Cayman (see Result); not yet on SI/CIK.

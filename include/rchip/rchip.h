@@ -30,12 +30,14 @@
 #include <libraries/Picasso96.h>
 #include "p96/boardinfo.h"
 
-#define RCHIP_LIB_NAME   "radeon.chip"
+#include "radeon/radeon_build_family.h"
+#define RCHIP_LIB_NAME   RAD_BUILD_MODULE
 /* Driver version, pre-release until 1.0: lib_Version / rt_Version use
  * the major number, lib_Revision the minor one. */
-#define RCHIP_VER_MAJOR  0
-#define RCHIP_VER_MINOR  60
-#define RCHIP_VERSION    "0.63"
+#include "radeon/radeon_version.h"
+#define RCHIP_VER_MAJOR  RADEON_RELEASE_MAJOR
+#define RCHIP_VER_MINOR  RADEON_RELEASE_MINOR
+#define RCHIP_VERSION    RADEON_RELEASE_TEXT
 
 /* Board type for BoardInfo->BoardType: a value outside Hyperion's
  * reserved range; display only. */
@@ -44,9 +46,9 @@
 /* Logging to the serial port / debug buffer (DumpDebugBuffer). */
 extern struct ExecIFace *g_IExec_early;
 #define DCHIP(fmt, ...) \
-    do { if (g_IExec_early) g_IExec_early->DebugPrintF("[radeon.chip] " fmt "\n", ##__VA_ARGS__); } while (0)
+    do { if (g_IExec_early) g_IExec_early->DebugPrintF("[" RCHIP_LIB_NAME "] " fmt "\n", ##__VA_ARGS__); } while (0)
 #define DBOARD(fmt, ...) \
-    do { if (g_IExec_early) g_IExec_early->DebugPrintF("[RadeonBoard] " fmt "\n", ##__VA_ARGS__); } while (0)
+    do { if (g_IExec_early) g_IExec_early->DebugPrintF("[" RAD_BUILD_BOARD "] " fmt "\n", ##__VA_ARGS__); } while (0)
 #ifdef RCHIP_VERBOSE
 #define DCHIP_V(fmt, ...)  DCHIP(fmt, ##__VA_ARGS__)
 #define DBOARD_V(fmt, ...) DBOARD(fmt, ##__VA_ARGS__)
@@ -77,6 +79,7 @@ struct RChip {
     struct RadeonState   rs;            /* hardware half                     */
     struct ExecIFace    *IExec;
     struct BoardInfo    *bi;
+    volatile BOOL        resetting; /* reset callback: no new worker requests */
 
     /* VRAM as Picasso96 sees it: the CPU-visible aperture (BAR0) from
      * VRAM offset 0.  Card memory is [0, mem_size); the reserved block
@@ -87,6 +90,7 @@ struct RChip {
     /* Current Picasso96 view of the display. */
     struct ModeInfo     *mode;
     uint32               width, height;
+    uint32               mode_bpp; /* requested SetGC depth, separate from actual SetPanning format */
     RGBFTYPE             format;
     APTR                 scan_mem;      /* SetPanning: bitmap on screen      */
     uint32               scan_width;    /* SetPanning: bitmap width (pixels) */
@@ -131,6 +135,7 @@ struct RChip {
     volatile uint32     *ring_cpu;
     uint32               ring_wptr, ring_pending;
     BOOL                 ring_busy;     /* committed work may be running     */
+    BOOL                 dma_fault, ni_gpu_fault; /* retain allocations after uncertain completion */
     uint32               ring_rptr_seen; /* last read pointer read back      */
     BOOL                 fill_swap;
     uint32               accel_count[11];
@@ -151,13 +156,13 @@ struct RChip {
 
     /* rchip_gart.c (0.46): GART on (self-test passed), its GPU address,
      * fence/test page in main memory, DMA list, next free window page */
-    BOOL                 gart;
+    BOOL                 gart, ni_rm_ready, ni_gart_comp_ready, gart_quarantined;
     uint64               gart_start;
     UBYTE               *gart_ram;
     struct DMAEntry     *gart_list;
     uint32               gart_next;
-    struct Interrupt     gart_reset;
-    BOOL                 gart_reset_on;
+    struct Interrupt     reset_callback;
+    BOOL                 reset_callback_on;
     uint32               gart_calls, gart_fails;   /* drawing calls with main memory */
     /* rchip_rm.c (0.52): RadeonHD_RM.resource for mesa.library */
     APTR                 rm;
@@ -175,6 +180,7 @@ struct RChip {
      * <=16, <=64, <=256, <=1024, <=4096, more; and fills one pixel high or wide */
     uint32               size_hist[2][6];
     uint32               fill_thin;
+    uint32               rect_rejects;
     uint32               comp_hw, comp_sw, comp_px, comp_logged;   /* composite hook */
     uint32               comp_mask;     /* of comp_hw: mask / solid colour / modulation (0.49) */
     uint32               comp_vtx;      /* of comp_hw: vertex arrays (0.58) */
@@ -196,7 +202,10 @@ struct RChip {
     BOOL                 hw_mode_ok;
     uint32               gfx_resets;    /* GPU resets after a hang (rchip_gfx.c) */
     BOOL                 irq;           /* VBlank interrupt running (rchip_irq.c) */
-    BOOL                 irq_server;    /* bi->HardInterrupt added with AddIntServer */
+    BOOL                 irq_server;    /* driver server added with AddIntServer */
+    struct Interrupt     irq_private;   /* NI: never share PCIGraphics.card list node */
+    struct Interrupt    *irq_node;
+    volatile uint32      irq_causes, irq_overflows, irq_badptr;
     ULONG                irq_num;       /* PCIDevice->MapInterrupt() */
     uint32               irq_rptr;      /* IH ring read pointer (bytes) */
     volatile uint32      irq_vblanks;   /* VBlank interrupts seen on our CRTC */
@@ -221,11 +230,24 @@ BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc);
  * surface addresses in 256-byte units (GRPH_PRIMARY_SURFACE_ADDRESS
  * bits 7:0 are ignored), so every block can be scanned out. */
 #define RCHIP_MEM_ALIGN  256
+/* FAST restart: invalidate only software references at new resident entry. */
+void   rchip_new_boot(void);
+BOOL   rchip_boot_after_reset(void);
+void   rchip_mem_forget(void);
+void   rchip_info_forget(void);
+void   rchip_rm_forget(void);
+void   rchip_dpm_forget(void);
+BOOL   rchip_dpm_reset_stop(struct RChip *rc);
+BOOL   rchip_reset_boot_check(struct RChip *rc);
+void   rchip_reset_install(struct RChip *rc);
+BOOL   rchip_accel_reset_quiesce(struct RChip *rc);
+void   rchip_irq_reset_quiesce(struct RChip *rc);
 BOOL   rchip_mem_init(struct RChip *rc);
 void   rchip_mem_exit(struct RChip *rc);
 void   rchip_mem_fill_vtable(struct BoardInfo *bi);
 /* TRUE if mem lies in card memory; *off = its VRAM offset */
 BOOL   rchip_mem_offset(const struct RChip *rc, const void *mem, uint32 *off);
+BOOL   rchip_mem_contains(struct RChip *rc, uint64 off, uint64 bytes);
 
 /* rchip_modes.c */
 void   rchip_modes_init(struct RChip *rc, struct BoardInfo *bi);
@@ -246,6 +268,7 @@ uint32 rchip_pitch_pixels(uint32 width, uint32 bpp);
 /* rchip_scanout.c */
 int    rchip_scanout_find_crtc(const struct RadeonState *rs);
 void   rchip_scanout_apply(struct RChip *rc);
+uint32 rchip_display_select_connector(struct RChip *rc, int connector);
 BOOL   rchip_scanout_read_timing(const struct RadeonState *rs, int crtc,
                                  struct RChipTiming *t);
 void   rchip_lut_load(struct RChip *rc, uint32 start, uint32 count);
@@ -315,16 +338,23 @@ void   rchip_rm_info(void);             /* push the RM counters into the info bl
 /* rchip_info.c (0.57): named memory "resident"/"radeon.chip.info" for tools */
 void   rchip_info_publish(struct RChip *rc);
 void   rchip_info_mode(const struct radeon_mode *m);
+void   rchip_info_display_update(struct RChip *rc);
+void   rchip_info_display_process(struct RChip *rc);
+void   rchip_info_display_control_ready(BOOL ready);
 void   rchip_info_rm(uint32 contexts, uint32 buffers, uint32 refused, uint32 gtt_kb,
                      uint32 vram_kb, uint32 client_ibs);
 void   rchip_gart_begin(struct RChip *rc);
+void   rchip_gart_finish(struct RChip *rc);
 BOOL   rchip_gart_map(struct RChip *rc, const void *addr, uint32 len, BOOL gpu_reads, uint64 *gpu);
 void   rchip_gart_unmap(struct RChip *rc, const void *addr, uint32 len, BOOL gpu_reads);
 
 /* rchip_accel.c */
 void   rchip_accel_init(struct RChip *rc, struct BoardInfo *bi);
+void   rchip_accel_rebind(struct RChip *rc, struct BoardInfo *bi);
 void   rchip_accel_stats(struct RChip *rc, BOOL force);   /* log "stats:" (every 5 s, or now) */
+BOOL   rchip_accel_sync_checked(struct RChip *rc);
 void   rchip_accel_sync(struct RChip *rc);     /* wait until the DMA engine is idle */
+BOOL   rchip_accel_idle_checked_locked(struct RChip *rc);
 void   rchip_accel_idle_locked(struct RChip *rc); /* 0.60: both engines idle, accel_mutex held */
 APTR   rchip_cursor_cpu(struct RChip *rc);
 uint64 rchip_cursor_gpu(struct RChip *rc);

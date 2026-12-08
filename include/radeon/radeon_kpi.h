@@ -88,10 +88,15 @@ static inline u32 get_unaligned_le32(const void *p)
 #else
 #define RADEON_ATOM_LOG(...) radeon_log(__VA_ARGS__)
 #endif
-#define DRM_ERROR(fmt, ...)  RADEON_ATOM_LOG("[atom] ERROR " fmt, ##__VA_ARGS__)
-#define DRM_INFO(fmt, ...)   RADEON_ATOM_LOG("[atom] " fmt, ##__VA_ARGS__)
+#ifdef RADEON_CHIP
+#define RADEON_ATOM_PREFIX "[" RAD_BUILD_MODULE "] [atom] "
+#else
+#define RADEON_ATOM_PREFIX "[atom] "
+#endif
+#define DRM_ERROR(fmt, ...)  RADEON_ATOM_LOG(RADEON_ATOM_PREFIX "ERROR " fmt, ##__VA_ARGS__)
+#define DRM_INFO(fmt, ...)   RADEON_ATOM_LOG(RADEON_ATOM_PREFIX fmt, ##__VA_ARGS__)
 #define DRM_DEBUG(fmt, ...)  do {} while (0)
-#define pr_info(fmt, ...)    RADEON_ATOM_LOG("[atom] " fmt, ##__VA_ARGS__)
+#define pr_info(fmt, ...)    RADEON_ATOM_LOG(RADEON_ATOM_PREFIX fmt, ##__VA_ARGS__)
 #define printk(...)          RADEON_ATOM_LOG(__VA_ARGS__)
 
 /* atom.c: SDEBUG(..."taken: %s", str_yes_no(execute)) */

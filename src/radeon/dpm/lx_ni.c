@@ -34,3 +34,12 @@ void tn_smc_wreg(struct radeon_device *rdev, u32 reg, u32 v)
 	WREG32(TN_SMC_IND_DATA_0, (v));
 	spin_unlock_irqrestore(&rdev->smc_idx_lock, flags);
 }
+
+/* AmigaOS bridge: use the already hardware-tested Cayman MC uploader.
+ * Linux returns zero on success, the local helper returns 0 or 1. */
+int ni_mc_load_microcode(struct radeon_device *rdev)
+{
+    if (!rdev || !rdev->rs || rdev->family != CHIP_CAYMAN || rdev->rs->shared)
+        return -EINVAL;
+    return radeon_cayman_mc_load(rdev->rs) < 0 ? -EINVAL : 0;
+}

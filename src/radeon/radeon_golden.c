@@ -210,10 +210,59 @@ static const struct radeon_golden hainan_golden[] = {
     { 0x098F8, 0xFFFFFFFF, 0x02011003, 0, "GB_ADDR_CONFIG" },
 };
 
+/* Linux radeon/ni.c, Cayman tables in ni_init_golden_registers order.
+ * No graphics reapply until a native Cayman CP startup exists. */
+static const struct radeon_golden cayman_golden[] = {
+    { 0x05EB4, 0xFFFFFFFF, 0x00000002, 0, "?" },
+    { 0x05E78, 0x8F311FF1, 0x001000F0, 0, "AZ_HOT_PLUG_CONTROL" },
+    { 0x03F90, 0xFFFF0000, 0xFF000000, 0, "CGTS_SYS_TCC_DISABLE" },
+    { 0x09148, 0xFFFF0000, 0xFF000000, 0, "CGTS_TCC_DISABLE" },
+    { 0x03F94, 0xFFFF0000, 0xFF000000, 0, "CGTS_USER_SYS_TCC_DISABLE" },
+    { 0x0914C, 0xFFFF0000, 0xFF000000, 0, "CGTS_USER_TCC_DISABLE" },
+    { 0x00C78, 0x00000080, 0x00000080, 0, "?" },
+    { 0x00BD4, 0x70073777, 0x00011003, 0, "DMIF_ADDR_CONFIG" },
+    { 0x0D02C, 0xBFFFFF1F, 0x08421000, 0, "DMA_CNTL" },
+    { 0x0D0B8, 0x73773777, 0x02011003, 0, "DMA_TILING_CONFIG" },
+    { 0x05BC0, 0x00200000, 0x50100000, 0, "?" },
+    { 0x098F8, 0x33773777, 0x02011003, 0, "GB_ADDR_CONFIG" },
+    { 0x098FC, 0xFFFFFFFF, 0x76541032, 0, "GB_BACKEND_MAP" },
+    { 0x07030, 0x31000311, 0x00000011, 0, "HDMI_CONTROL" },
+    { 0x02F48, 0x33773777, 0x42010001, 0, "HDP_ADDR_CONFIG" },
+    { 0x06B28, 0x00000010, 0x00000012, 0, "LB_SYNC_RESET_SEL" },
+    { 0x07728, 0x00000010, 0x00000012, 0, "?" },
+    { 0x10328, 0x00000010, 0x00000012, 0, "?" },
+    { 0x10F28, 0x00000010, 0x00000012, 0, "?" },
+    { 0x11B28, 0x00000010, 0x00000012, 0, "?" },
+    { 0x12728, 0x00000010, 0x00000012, 0, "?" },
+    { 0x0240C, 0x000007FF, 0x00000000, 0, "?" },
+    { 0x08A14, 0xF000001F, 0x00000007, 0, "PA_CL_ENHANCE" },
+    { 0x08B24, 0x3FFF3FFF, 0x00FF0FFF, 0, "PA_SC_FORCE_EOV_MAX_CNTS" },
+    { 0x08B10, 0x0000FF0F, 0x00000000, 0, "PA_SC_LINE_STIPPLE_STATE" },
+    { 0x28A4C, 0x07FFFFFF, 0x06000000, 0, "?" },
+    { 0x0010C, 0x00000001, 0x00010003, 0, "?" },
+    { 0x0A02C, 0xFFFFFFFF, 0x0000009B, 0, "SMX_EVENT_CTL" },
+    { 0x0913C, 0x0000010F, 0x01000100, 0, "SPI_CONFIG_CNTL_1" },
+    { 0x08C04, 0xF8FF00FF, 0x40600060, 0, "SQ_GPR_RESOURCE_MGMT_1" },
+    { 0x28350, 0x00000F01, 0x00000000, 0, "SX_MISC" },
+    { 0x09508, 0x3700001F, 0x00000002, 0, "TA_CNTL_AUX" },
+    { 0x0960C, 0xFFFFFFFF, 0x54763210, 0, "TCP_CHAN_STEER_LO" },
+    { 0x088C4, 0x001F3AE3, 0x00000082, 0, "VGT_CACHE_INVALIDATION" },
+    { 0x088D0, 0xFFFFFFFF, 0x0F40DF40, 0, "?" },
+    { 0x088D4, 0x0000001F, 0x00000010, 0, "VGT_GS_VERTEX_REUSE" },
+    { 0x08974, 0xFFFFFFFF, 0x00000000, 0, "VGT_NUM_INSTANCES" },
+    { 0x03E5C, 0xFFFFFFFF, 0x00000000, 0, "?" },
+    { 0x03E48, 0xFFFFFFFF, 0x00000000, 0, "?" },
+    { 0x03E4C, 0xFFFFFFFF, 0x00000000, 0, "?" },
+    { 0x03E64, 0xFFFFFFFF, 0x00000000, 0, "?" },
+    { 0x03E50, 0xFFFFFFFF, 0x00000000, 0, "?" },
+    { 0x03E60, 0xFFFFFFFF, 0x00000000, 0, "?" },
+};
+
 const struct radeon_golden *radeon_golden_table(enum radeon_family chip, unsigned *n)
 {
 #define T(name) *n = sizeof(name) / sizeof(name[0]); return name
     switch (chip) {
+    case CHIP_CAYMAN:   T(cayman_golden);
     case CHIP_TAHITI:   T(tahiti_golden);
     case CHIP_PITCAIRN: T(pitcairn_golden);
     case CHIP_VERDE:    T(verde_golden);
@@ -240,9 +289,16 @@ unsigned radeon_golden_apply_all(struct RadeonState *rs)
     const struct radeon_golden *g = radeon_golden_table(rs->chip, &n);
     if (!g)
         return 0;
-    for (i = 0; i < n; i++)
+    unsigned done=0;
+    for (i = 0; i < n; i++) {
+        /* Cayman address clients and backend map are programmed together
+         * by radeon_cayman_gpu_init after stopping the display. */
+        if (rs->chip == CHIP_CAYMAN && (g[i].reg==0x0bd4 || g[i].reg==0xd0b8 ||
+            g[i].reg==0x98f8 || g[i].reg==0x98fc || g[i].reg==0x2f48)) continue;
         rad_wreg32(rs, g[i].reg, golden_result(&g[i], rad_rreg32(rs, g[i].reg)));
-    return n;
+        done++;
+    }
+    return done;
 }
 
 /* Write the graphics-block entries (radeon.chip).  Returns how many. */
@@ -263,16 +319,21 @@ unsigned radeon_golden_apply_gfx(struct RadeonState *rs)
  * (read-only, also in shared mode). */
 void radeon_golden_report(struct RadeonState *rs)
 {
-    unsigned n, i, same = 0, diff = 0, gsame = 0, gdiff = 0;
+    unsigned n, i, same = 0, diff = 0, gsame = 0, gdiff = 0, unavailable = 0;
     const struct radeon_golden *g = radeon_golden_table(rs->chip, &n);
     if (!g) {
         DRAD("regs: no Linux golden table for chip %s", radeon_chip_name(rs->chip));
         return;
     }
     DRAD("regs: Linux golden registers for %s, compared bit by bit under the mask "
-         "(radeon.chip 0.61 writes all at start; G = graphics block, written again in si_gpu_init; values set by si_gpu_init itself may differ):",
+         "(golden settings written at start; G = graphics block, written again in si_gpu_init; values set by si_gpu_init itself may differ):",
          radeon_chip_name(rs->chip));
     for (i = 0; i < n; i++) {
+        if (!rs->mmio_base || rs->mmio_size < 8 || (rs->shared && (g[i].reg > rs->mmio_size - 4))) {
+            DRAD("regs: 0x%05lX %s unavailable (no direct MMIO access)", (unsigned long)g[i].reg, g[i].name);
+            unavailable++;
+            continue;
+        }
         uint32 now = rad_rreg32(rs, g[i].reg);
         uint32 want = golden_result(&g[i], now);      /* what Linux leaves in the register */
         /* 0.61: only the bits under the mask -- Linux ORs the value in
@@ -287,8 +348,8 @@ void radeon_golden_report(struct RadeonState *rs)
         if (ok) { same++; if (g[i].apply) gsame++; }
         else    { diff++; if (g[i].apply) gdiff++; }
     }
-    DRAD("regs: %u of %u entries as in Linux, %u different (graphics block: %u same, %u different)",
-         same, n, diff, gsame, gdiff);
+    DRAD("regs: %u of %u entries as in Linux, %u different, %u unavailable (graphics block: %u same, %u different)",
+         same, n, diff, unavailable, gsame, gdiff);
 }
 
 /* Engine clock in kHz from the SPLL registers (CG_SPLL_FUNC_CNTL = f1,
@@ -328,7 +389,7 @@ uint32 radeon_si_sclk_khz(uint32 ref_khz, uint32 f1, uint32 f3)
 {
     uint32 refdiv = ((f1 >> 4) & 0x3f) + 1, pdiv = (f1 >> 20) & 0x7f, fb = f3 & 0x03ffffffu;
     uint32 whole, frac;
-    if (pdiv == 0 || (f1 & 1u) || fb == 0 || ref_khz == 0)
+    if (f1==0xffffffffu || f3==0xffffffffu || pdiv == 0 || (f1 & 1u) || fb == 0 || ref_khz == 0)
         return 0;
     whole = fb >> 14;
     frac = fb & 0x3fff;
@@ -341,6 +402,17 @@ uint32 radeon_si_sclk_khz(uint32 ref_khz, uint32 f1, uint32 f3)
  * si_fan_ctrl_get_fan_speed_percent(), the SPLL/MPLL decoding above. */
 void radeon_si_live_read(struct RadeonState *rs, uint32 ref_khz, struct radeon_si_live *o)
 {
+    if (rs->chip==CHIP_CAYMAN) {
+        uint32 pi=rad_rreg32(rs,0x66c), t=(rad_rreg32(rs,0x740)>>16)&0x7ffu;
+        o->cur_level=(pi>>4)&15; o->target_level=pi&15;
+        o->sclk_khz=radeon_si_sclk_khz(ref_khz,rad_rreg32(rs,0x600),rad_rreg32(rs,0x608));
+        o->mclk_khz=0; /* NI MPLL decode is not the SI formula */
+        o->temp_c=(t&0x700)?-1:(int32)(t/2);
+        o->fan_pct=-1; /* NI fan tach/PWM decode not validated */
+        uint32 g=rad_rreg32(rs,0x8010);
+        o->gui_busy=g!=0xffffffffu&&(g&0x80000000u)!=0;
+        return;
+    }
     uint32 pi = rad_rreg32(rs, 0x798);                  /* TARGET_AND_CURRENT_PROFILE_INDEX */
     uint32 t = rad_rreg32(rs, 0x714);                   /* CG_MULT_THERMAL_STATUS */
     uint32 ts = rad_rreg32(rs, 0x704);                  /* CG_THERMAL_STATUS */

@@ -17,6 +17,7 @@
 #define RADEON_DPM_SHIM_RADEON_H
 
 #include "radeon_family.h"
+#include "radeon/radeon_build_family.h"
 #include "radeon_reg.h"		/* as Linux radeon.h */
 
 /* ---- byte order (kernel: __BIG_ENDIAN only on big-endian targets) ---- */
@@ -90,9 +91,9 @@ void radeon_dpm_warn(const char *file, int line);
 #undef DRM_ERROR
 #undef DRM_INFO
 #undef pr_info
-#define DRM_ERROR(fmt, ...)         RADEON_ATOM_LOG("[radeon.chip] dpm: ERROR " fmt, ##__VA_ARGS__)
-#define DRM_INFO(fmt, ...)          RADEON_ATOM_LOG("[radeon.chip] dpm: " fmt, ##__VA_ARGS__)
-#define pr_info(fmt, ...)           RADEON_ATOM_LOG("[radeon.chip] dpm: " fmt, ##__VA_ARGS__)
+#define DRM_ERROR(fmt, ...)         RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: ERROR " fmt, ##__VA_ARGS__)
+#define DRM_INFO(fmt, ...)          RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: " fmt, ##__VA_ARGS__)
+#define pr_info(fmt, ...)           RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: " fmt, ##__VA_ARGS__)
 #define KERN_ERR      ""
 #define KERN_CONT     ""
 #define pr_cont(fmt, ...)           RADEON_ATOM_LOG(fmt, ##__VA_ARGS__)
@@ -101,13 +102,15 @@ void radeon_dpm_warn(const char *file, int line);
 /* DRM_DEBUG: compiled out as in a non-debug kernel, arguments still used */
 #undef DRM_DEBUG
 #define DRM_DEBUG(fmt, ...)         do { if (0) RADEON_ATOM_LOG(fmt, ##__VA_ARGS__); } while (0)
-#define DRM_DEBUG_KMS(fmt, ...)     RADEON_ATOM_LOG("[radeon.chip] dpm: " fmt, ##__VA_ARGS__)
+#define DRM_DEBUG_KMS(fmt, ...)     RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: " fmt, ##__VA_ARGS__)
+#define rdev_to_drm(rdev) ((struct drm_device *)0)
+#define drm_dbg_kms(dev, fmt, ...) do { (void)(dev); DRM_DEBUG(fmt, ##__VA_ARGS__); } while (0)
 #define DRM_DEBUG_DRIVER(fmt, ...)  do {} while (0)
-#define DRM_WARN(fmt, ...)          RADEON_ATOM_LOG("[radeon.chip] dpm: WARNING " fmt, ##__VA_ARGS__)
-#define pr_err(fmt, ...)            RADEON_ATOM_LOG("[radeon.chip] dpm: ERROR " fmt, ##__VA_ARGS__)
-#define pr_warn(fmt, ...)           RADEON_ATOM_LOG("[radeon.chip] dpm: WARNING " fmt, ##__VA_ARGS__)
-#define dev_err(d, fmt, ...)        RADEON_ATOM_LOG("[radeon.chip] dpm: ERROR " fmt, ##__VA_ARGS__)
-#define dev_info(d, fmt, ...)       RADEON_ATOM_LOG("[radeon.chip] dpm: " fmt, ##__VA_ARGS__)
+#define DRM_WARN(fmt, ...)          RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: WARNING " fmt, ##__VA_ARGS__)
+#define pr_err(fmt, ...)            RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: ERROR " fmt, ##__VA_ARGS__)
+#define pr_warn(fmt, ...)           RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: WARNING " fmt, ##__VA_ARGS__)
+#define dev_err(d, fmt, ...)        RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: ERROR " fmt, ##__VA_ARGS__)
+#define dev_info(d, fmt, ...)       RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: " fmt, ##__VA_ARGS__)
 
 /* locks: the DPM code runs in the chip's init path and in calls that hold
  * the accel mutex (see radeon_si_dpm_glue.c) */
@@ -127,7 +130,7 @@ struct i2c_board_info { char type[20]; unsigned short addr; };
 
 /* debugfs output (si_dpm_debugfs_print_current_performance_level) */
 struct seq_file;
-#define seq_printf(m, fmt, ...)           RADEON_ATOM_LOG("[radeon.chip] dpm: " fmt, ##__VA_ARGS__)
+#define seq_printf(m, fmt, ...)           RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: " fmt, ##__VA_ARGS__)
 
 #define PCI_VENDOR_ID_ATI 0x1002
 

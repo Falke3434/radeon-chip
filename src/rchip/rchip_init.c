@@ -25,6 +25,8 @@
 
 #include "rchip/rchip.h"
 #include "radeon/radeon_golden.h"
+#include "radeon/radeon_dpm.h"
+#include "radeon/radeon_build_family.h"
 
 static void rchip_free(struct ExecIFace *IExec)
 {
@@ -41,6 +43,75 @@ static void rchip_free(struct ExecIFace *IExec)
     }
 }
 
+
+/* Fill a new BoardInfo belonging to the current graphics.library. */
+static void rchip_boardinfo_setup(struct RChip *rc, struct BoardInfo *bi)
+{
+    struct RadeonState *rs = &rc->rs;
+    bi->BoardName              = (STRPTR)"Radeon";
+    bi->BoardType              = BT_RADEONCHIP;
+    bi->PaletteChipType        = 0;
+    bi->GraphicsControllerType = 0;
+    bi->MoniSwitch             = 1;
+    /* memory clock in Hz for tools (Ranger, GfxBench): the highest
+     * PowerPlay level when DPM runs, else the clock set or the boot one */
+    {
+        uint32 mk = rs->clk.pp_mclk ? rs->clk.pp_mclk :
+                    rs->clk.mclk    ? rs->clk.mclk    : rs->clk.boot_mclk;
+        bi->MemoryClock = mk * 1000u;
+    }
+    {
+        const char *vbi = "Radeon.vbi";
+        char *dst = bi->VBIName;
+        ULONG i;
+        for (i = 0; i < sizeof(bi->VBIName) - 1 && vbi[i]; i++) dst[i] = vbi[i];
+        for (; i < sizeof(bi->VBIName); i++) dst[i] = '\0';
+    }
+
+    bi->MemoryBase   = (APTR)rc->vram_cpu;
+    bi->MemorySize   = rc->mem_size;
+    bi->MemoryIOBase = NULL;
+    boardinfo_set_memory_space(bi, (APTR)rc->vram_cpu, rc->mem_size);
+
+    for (int c = 1; c <= 4; c++) {
+        if (c == 3) continue;
+        bi->MaxHorValue[c]      = 4096;
+        bi->MaxVerValue[c]      = 4096;
+        bi->MaxHorResolution[c] = 4096;
+        bi->MaxVerResolution[c] = 4096;
+    }
+
+    bi->Flags           = BIF_NOMEMORYMODEMIX | BIF_BLITTER;
+    bi->SoftSpriteFlags = 0;
+    bi->ChipFlags       = 0;
+    bi->CardFlags       = 0;
+
+    bi->RGBFormats    = (UWORD)(RGBFF_CLUT | RGBFF_R5G6B5 | RGBFF_A8R8G8B8);
+    bi->BitsPerCannon = 8;
+    bi->RGBFormat     = RGBFB_A8R8G8B8;
+    bi->Depth         = 32;
+    bi->Mask          = 0xFFFFFFFFUL;
+    bi->Border        = FALSE;
+
+    boardinfo_set_pci_id(bi, rs->vendor, rs->device);
+    boardinfo_set_sync_time(bi, 0, 0);
+}
+
+/* Only called from the resident entry before acquiring any new OS objects.
+ * Do not release old heap objects here; the new Exec owns its own allocator. */
+void rchip_new_boot(void)
+{
+    g_rchip = NULL;
+    rchip_mem_forget();
+    rchip_info_forget();
+    rchip_rm_forget();
+    rchip_dpm_forget();
+    radeon_atom_forget();
+    radeon_kms_forget();
+    radeon_si_gfx_forget();
+    radeon_si_gart_forget();
+}
+
 BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc)
 {
     struct ExecBase  *SysBase = *(struct ExecBase **)4;
@@ -50,10 +121,10 @@ BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc)
 
     g_IExec_early  = IExec;
     g_radeon_iexec = IExec;
-    DCHIP("=== radeon.chip " RCHIP_VERSION " HardwareInit ===");
+    DCHIP("=== " RCHIP_LIB_NAME " " RCHIP_VERSION " HardwareInit ===");
 
     if (g_rchip) {
-        DCHIP("already initialised -- only one Radeon board is supported");
+        DCHIP("HardwareInit: duplicate call in current boot refused");
         return FALSE;
     }
 
@@ -70,6 +141,7 @@ BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc)
     rc->IExec = IExec;
     rc->bi    = bi;
 
+    DCHIP("build GPU family: %s", RAD_BUILD_NAME);
     /* --- 2. PCI device, registers, chip --- */
     rs->IExec = IExec;
     rs->require_exclusive = TRUE;
@@ -103,6 +175,12 @@ BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc)
         DCHIP("CRTC%d is running: the Workbench will be shown with its timing", rc->crtc);
     else
         DCHIP("no CRTC running: no picture (mode setting needs a running CRTC)");
+
+    if (!rchip_reset_boot_check(rc)) {
+        DCHIP("boot: previous GPU runtime not safely stopped; refusing new initialization");
+        rchip_free(IExec);
+        return FALSE;
+    }
 
     /* --- 4. video BIOS --- */
     if (radeon_bios_read_from_card(rs))
@@ -146,10 +224,84 @@ BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc)
     if (!rs->shared) {
         unsigned ng = radeon_golden_apply_all(rs);
         if (ng)
-            DCHIP("golden registers of the Linux driver written (%u entries, all of the table)", ng);
+            DCHIP("golden registers of the Linux driver written (%u entries%s)", ng,
+                  rs->chip==CHIP_CAYMAN?"; Cayman address geometry deferred":"; all of the table");
     }
-    if (rs->atom && !rs->shared && !rchip_dpm_init(rc))
-        radeon_atom_raise_clocks(rs);
+    struct RadeonCaymanDisplaySave ds;
+    BOOL stopped = FALSE;
+    if (rs->chip == CHIP_CAYMAN && !rs->shared)
+        stopped = radeon_cayman_display_stop(rs, &ds) == 0;
+    BOOL thermal_ready = TRUE;
+    if (rs->chip == CHIP_CAYMAN && !rs->shared) {
+        uint32 smc_size = 0;
+        const uint8 *smc = radeon_si_fw_blob("CAYMAN_smc", &smc_size);
+        DCHIP("cayman: SMC firmware layout %s (%lu bytes)",
+              radeon_cayman_smc_validate(smc, smc_size) ? "PASS" : "INVALID",
+              (unsigned long)smc_size);
+        DCHIP("cayman: NI fixed PowerPlay records %s (read-only structural check)",
+              radeon_atom_cayman_dpm_preflight(rs) ? "PASS" : "not validated");
+        thermal_ready = radeon_cayman_thermal_enable(rs) == 0;
+    }
+    BOOL dpm_started = FALSE;
+    if (rs->atom && !rs->shared && (rs->chip != CHIP_CAYMAN || (stopped && thermal_ready)))
+        dpm_started = rchip_dpm_init(rc);
+    if (rs->clk.flags & RADEON_CLK_NI_DPM_UNSAFE) {
+        DCHIP("cayman: incomplete NI DPM start, aborting board initialization without further clock writes");
+        rchip_free(IExec);
+        return FALSE;
+    }
+    if (rs->atom && !rs->shared && !dpm_started) {
+        if (rs->chip != CHIP_CAYMAN || (stopped && thermal_ready)) radeon_atom_raise_clocks(rs);
+        else DCHIP("cayman: clock initialization deferred: display or thermal precondition failed");
+    }
+    if (rs->clk.flags & RADEON_CLK_MCLK_UNSAFE) {
+        DCHIP("cayman: memory clock recovery failed; aborting board initialization");
+        if (stopped) radeon_cayman_display_resume(rs, &ds);
+        rchip_free(IExec);
+        return FALSE;
+    }
+    if (rs->chip == CHIP_CAYMAN && !rs->shared) {
+        int mrrs = radeon_cayman_mrrs(rs);
+        uint64 base = (uint64)(rad_rreg32(rs, 0x2024) & 0xffffu) << 24;
+        uint64 scratch = base + rs->vram_aperture - RCHIP_RESERVED_VRAM + RCHIP_RES_GART_DUMMY;
+        int mc = -1;
+        if (rs->vram_aperture >= RCHIP_RESERVED_VRAM) {
+            volatile uint32 *dummy = (volatile uint32 *)(rs->vram_base + rs->vram_aperture - RCHIP_RESERVED_VRAM + RCHIP_RES_GART_DUMMY);
+            for (unsigned i=0;i<1024;i++) dummy[i]=0;
+            mc = radeon_cayman_mc_aperture(rs, scratch);
+        }
+        DCHIP("cayman: MRRS result %d, MC aperture result %d", mrrs, mc);
+        if (mc == -2) {
+            DCHIP("cayman: MC aperture rollback failed; aborting board initialization");
+            if (stopped) radeon_cayman_display_resume(rs, &ds);
+            rchip_free(IExec);
+            return FALSE;
+        }
+        int result = radeon_cayman_gpu_init(rs);
+        DCHIP("cayman: GPU init result %d", result);
+        if (result == -2) {
+            DCHIP("cayman: address geometry rollback failed; aborting board initialization");
+            rchip_free(IExec);
+            return FALSE;
+        }
+        /* ATOM clock commands may touch the power-management registers. */
+        if (thermal_ready && radeon_cayman_thermal_enable(rs) != 0) {
+            DCHIP("cayman: thermal setup not verified after clock/GPU initialization");
+            if (dpm_started) {
+                DCHIP("cayman: active DPM thermal recheck failed; aborting board initialization");
+                rchip_free(IExec);
+                return FALSE;
+            }
+            if (stopped && (rs->clk.flags & RADEON_CLK_VALID) &&
+                !radeon_atom_cayman_restore_sclk(rs)) {
+                DCHIP("cayman: boot SCLK recovery failed; aborting board initialization");
+                radeon_cayman_display_resume(rs, &ds);
+                rchip_free(IExec);
+                return FALSE;
+            }
+        }
+    }
+    if (stopped) radeon_cayman_display_resume(rs, &ds);
     rc->fb_gpu  = (uint64)(rad_rreg32(rs, 0x2024) & 0xFFFFu) << 24;
     rc->res_off = rs->vram_aperture - RCHIP_RESERVED_VRAM;
     rc->res_gpu = rc->fb_gpu + rc->res_off;
@@ -163,68 +315,13 @@ BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc)
     /* --- 6. BoardInfo --- */
     /* bi->CardBase / bi->ChipBase are set by hook_InitBoard
      * (rchip_board.c); bi->ExecBase / bi->UtilBase by PCIGraphics.card. */
-    bi->BoardName              = (STRPTR)"Radeon";
-    bi->BoardType              = BT_RADEONCHIP;
-    bi->PaletteChipType        = 0;             /* PCT_Unknown */
-    bi->GraphicsControllerType = 0;             /* GCT_Unknown */
-    bi->MoniSwitch             = 1;
-    bi->MemoryClock            = 0;
-    {
-        const char *vbi = "Radeon.vbi";
-        char *dst = bi->VBIName;
-        ULONG i;
-        for (i = 0; i < sizeof(bi->VBIName) - 1 && vbi[i]; i++) dst[i] = vbi[i];
-        for (; i < sizeof(bi->VBIName); i++) dst[i] = '\0';
-    }
-
-    bi->MemoryBase   = (APTR)rc->vram_cpu;
-    bi->MemorySize   = rc->mem_size;
-    bi->MemoryIOBase = NULL;
-    boardinfo_set_memory_space(bi, (APTR)rc->vram_cpu, rc->mem_size);
-
-    /* Mode classes: 1 = CHUNKY (8 bit), 2 = HICOLOR (16 bit),
-     * 4 = TRUEALPHA (32 bit).  4096 x 4096 is within the DCE limits of
-     * every family handled here (DCE4 and newer: 16384 / 8192 max).
-     * PixelClockCount is set with the mode list (rchip_modes.c). */
-    for (int c = 1; c <= 4; c++) {
-        if (c == 3) continue;               /* no 24 bit packed formats */
-        bi->MaxHorValue[c]      = 4096;
-        bi->MaxVerValue[c]      = 4096;
-        bi->MaxHorResolution[c] = 4096;
-        bi->MaxVerResolution[c] = 4096;
-    }
-
-    /* Card memory is directly accessible VRAM.  BIF_HARDWARESPRITE is
-     * added by rchip_cursor.c.  BIF_BLITTER: RadeonHD.chip sets it once
-     * its blitter setup has succeeded (bit 15 of the Flags, in
-     * FUN_010039b0 of the binary), so every bitmap lives in card memory
-     * and the engines can blit between them (rchip_accel.c). */
-    /* The Flags are what RadeonHD.chip leaves in the BoardInfo (from its
-     * HardwareInit): low half NOMEMORYMODEMIX | HARDWARESPRITE | BLITTER
-     * (| VBLANKINTERRUPT, not implemented here), high half untouched, so
-     * NOT GRANTDIRECTACCESS, NOMASKBLITS, NOC2PBLITS or INDISPLAYCHAIN
-     * (radeon.chip 0.0 to 0.26 set those); SoftSpriteFlags 0. */
-    bi->Flags           = BIF_NOMEMORYMODEMIX | BIF_BLITTER;
-    bi->SoftSpriteFlags = 0;
-    bi->ChipFlags       = 0;
-    bi->CardFlags       = 0;
-
-    /* Formats the display engine can scan out from big-endian memory:
-     * CLUT through the LUT, R5G6B5 with ENDIAN_8IN16, A8R8G8B8 with
-     * ENDIAN_8IN32 (atombios_crtc.c on big-endian hosts). */
-    bi->RGBFormats    = (UWORD)(RGBFF_CLUT | RGBFF_R5G6B5 | RGBFF_A8R8G8B8);
-    bi->BitsPerCannon = 8;
-    bi->RGBFormat     = RGBFB_A8R8G8B8;
-    bi->Depth         = 32;
-    bi->Mask          = 0xFFFFFFFFUL;
-    bi->Border        = FALSE;
-
-    boardinfo_set_pci_id(bi, rs->vendor, rs->device);
-    boardinfo_set_sync_time(bi, 0, 0);
+    rchip_boardinfo_setup(rc, bi);
 
     rchip_fill_vtable(bi);
     rchip_gfx_init(rc);
     rchip_accel_init(rc, bi);
+    rchip_reset_install(rc);
+    if (!rs->shared) rchip_rm_init(rc);
     rchip_cursor_init(rc, bi);
     /* 0.61: VBlank interrupt (after the engine start: si_quiesce in
      * rchip_gfx_init switches off what a previous driver left on) */

@@ -7,7 +7,7 @@
  * have to know, so every log shows the complete audio state:
  *
  * 1. Display side (GPU registers, Linux dce6_afmt.c / evergreen_hdmi.c):
- *    - the audio endpoints ("AZ pins") of DCE6/DCE8: indirect registers
+ *    - the audio endpoints ("AZ pins") of DCE5: direct codec registers; DCE6/DCE8: indirect registers
  *      through AZ_F0_CODEC_ENDPOINT_INDEX/DATA + pin offset
  *      (dce6_endpoint_rreg).  Only the index register is written, the
  *      values are read.
@@ -27,6 +27,7 @@
  *    interrupts on), only the registers are read.
  */
 #include "rchip/rchip.h"
+#include "radeon/radeon_dce5_audio.h"
 #include <proto/expansion.h>
 #include <expansion/pci.h>
 #include <exec/execbase.h>
@@ -100,9 +101,14 @@ static const char *const az_desc_name[14] = {
     "one bit audio", "Dolby Digital+", "DTS-HD", "MAT (MLP)", "DST", "WMA Pro"
 };
 
-/* dce6_endpoint_rreg() */
+/* DCE5 direct codec register file; DCE6/8 indexed endpoints. */
 static uint32 az_rreg(struct RadeonState *rs, int pin, uint32 reg)
 {
+    if (radeon_family_of_chip(rs->chip)==RADEON_FAMILY_NI) {
+        uint32 off=radeon_dce5_codec_reg(reg);
+        return pin==0 && off ? rad_rreg32(rs,off) : 0;
+    }
+    if (rs->shared) return 0xffffffffu; /* no index write in shared mode */
     rad_wreg32(rs, AZ_F0_CODEC_ENDPOINT_INDEX + az_pin_off[pin], reg & 0xff);
     return rad_rreg32(rs, AZ_F0_CODEC_ENDPOINT_DATA + az_pin_off[pin]);
 }
@@ -110,6 +116,7 @@ static uint32 az_rreg(struct RadeonState *rs, int pin, uint32 reg)
 /* Linux radeon_audio_init(): number of audio pins */
 static int az_num_pins(enum RadeonFamily fam, int chip)
 {
+    if (fam == RADEON_FAMILY_NI) return 1; /* DCE5: shared logical pin */
     if (fam == RADEON_FAMILY_SI) {
         if (chip == CHIP_HAINAN) return 0;          /* no display block */
         if (chip == CHIP_OLAND)  return 2;          /* DCE6.4 */
@@ -136,7 +143,8 @@ static void az_dump_pin(struct RadeonState *rs, int pin)
 {
     uint32 spk  = az_rreg(rs, pin, AZ_CHANNEL_SPEAKER);
     uint32 hp   = az_rreg(rs, pin, AZ_HOT_PLUG_CONTROL);
-    uint32 cfg  = az_rreg(rs, pin, AZ_CONFIGURATION_DEFAULT);
+    BOOL dce5=radeon_family_of_chip(rs->chip)==RADEON_FAMILY_NI;
+    uint32 cfg  = dce5?0:az_rreg(rs, pin, AZ_CONFIGURATION_DEFAULT);
     uint32 lip  = az_rreg(rs, pin, AZ_RESPONSE_LIPSYNC);
     uint32 hbr  = az_rreg(rs, pin, AZ_RESPONSE_HBR);
     static const char *const conn[4] = {
@@ -144,16 +152,22 @@ static void az_dump_pin(struct RadeonState *rs, int pin)
 
     DRAD("audio: AZ pin %d: connectivity %s, audio %s, sink on %s%s%s, speakers 0x%02lx, "
          "lipsync video %lu audio %lu, HBR %s",
-         pin, conn[(cfg >> 30) & 3], (hp & 0x80000000u) ? "enabled" : "disabled",
+         pin, dce5?"DCE5 shared codec":conn[(cfg >> 30) & 3], (hp & 0x80000000u) ? "enabled" : "disabled",
          (spk & 0x10000) ? "HDMI" : "", (spk & 0x20000) ? " DP" : "",
          (spk & 0x30000) ? "" : "nothing",
          (unsigned long)(spk & 0x7f), (unsigned long)(lip & 0xff),
          (unsigned long)((lip >> 8) & 0xff), (hbr & 1) ? "capable" : "off");
-    DRAD("audio:   raw: CHANNEL_SPEAKER 0x%08lx, HOT_PLUG_CONTROL 0x%08lx, "
+    if (dce5)
+        DRAD("audio:   direct CHANNEL_SPEAKER 0x%08lx HOT_PLUG_CONTROL 0x%08lx LIPSYNC 0x%08lx HBR 0x%08lx",
+             (unsigned long)spk,(unsigned long)hp,(unsigned long)lip,(unsigned long)hbr);
+    else DRAD("audio:   raw: CHANNEL_SPEAKER 0x%08lx, HOT_PLUG_CONTROL 0x%08lx, "
          "CONFIGURATION_DEFAULT 0x%08lx, LIPSYNC 0x%08lx, HBR 0x%08lx",
          (unsigned long)spk, (unsigned long)hp, (unsigned long)cfg,
          (unsigned long)lip, (unsigned long)hbr);
 
+    if (dce5)
+        DRAD("audio:   DCE5 direct AZ_HOT_PLUG_CONTROL: pin enable mask 0x%lx, global audio %s",
+             (unsigned long)((hp>>24)&15),hp&0x80000000u?"on":"off");
     int nd = 0;
     for (int d = 0; d < 14; d++) {
         uint32 v = az_rreg(rs, pin, AZ_AUDIO_DESCRIPTOR0 + d);
@@ -178,8 +192,9 @@ static void az_dump_pin(struct RadeonState *rs, int pin)
     }
     if (!nd)
         DRAD("audio:   no audio descriptors (the driver writes them from the EDID: "
-             "dce6_afmt_write_sad_regs)");
+             "evergreen_hdmi_write_sad_regs / dce6_afmt_write_sad_regs)");
 
+    if (dce5) return; /* DCE6-only sink information */
     uint32 si0 = az_rreg(rs, pin, AZ_SINK_INFO0);
     uint32 si1 = az_rreg(rs, pin, AZ_SINK_INFO0 + 1);
     if (si0 || si1) {
@@ -205,7 +220,8 @@ static void afmt_dump(struct RadeonState *rs, int dig, BOOL in_use)
     uint32 fe  = rad_rreg32(rs, NI_DIG_FE_CNTL + o);
     uint32 be  = rad_rreg32(rs, NI_DIG_BE_CNTL + o);
     uint32 en  = rad_rreg32(rs, NI_DIG_BE_EN_CNTL + o);
-    uint32 src = rad_rreg32(rs, AFMT_AUDIO_SRC_CONTROL + o);
+    BOOL dce5=radeon_family_of_chip(rs->chip)==RADEON_FAMILY_NI;
+    uint32 src = dce5?0:rad_rreg32(rs, AFMT_AUDIO_SRC_CONTROL + o);
     static const char *const mode[8] = {
         "DP", "LVDS", "DVI", "HDMI", "?4", "DP MST", "?6", "?7" };
 
@@ -275,7 +291,11 @@ void rchip_audio_display_dump(struct RChip *rc, const char *when)
     int dig = radeon_kms_dig_encoder();
 
     if (pins < 0) {
-        DRAD("audio: display side: only DCE6/DCE8 (Southern/Sea Islands) are decoded");
+        DRAD("audio: display side: only DCE5/DCE6/DCE8 (Northern/Southern/Sea Islands) are decoded");
+        return;
+    }
+    if (rs->shared && fam!=RADEON_FAMILY_NI) {
+        DRAD("audio: indexed codec diagnosis skipped in shared mode");
         return;
     }
     if (pins == 0) {
@@ -289,12 +309,17 @@ void rchip_audio_display_dump(struct RChip *rc, const char *when)
         DRAD("audio: --- display side (%s), %d audio pins, monitor on DIG%d ---", when, pins, dig);
     uint32 dsrc = rad_rreg32(rs, DCCG_AUDIO_DTO_SOURCE);
     DRAD("audio: audio clock DTO: source 0x%08lx (DTO%d, crtc %lu), DTO0 %lu/%lu, DTO1 %lu/%lu "
-         "(phase/module, 24 MHz reference)",
+         "(phase/module, DCE5 wallclock ratio or DCE6/8 24 MHz)",
          (unsigned long)dsrc, (dsrc & 0x10) ? 1 : 0, (unsigned long)(dsrc & 7),
          (unsigned long)rad_rreg32(rs, DCCG_AUDIO_DTO0_PHASE),
          (unsigned long)rad_rreg32(rs, DCCG_AUDIO_DTO0_MODULE),
          (unsigned long)rad_rreg32(rs, DCCG_AUDIO_DTO1_PHASE),
          (unsigned long)rad_rreg32(rs, DCCG_AUDIO_DTO1_MODULE));
+    if (fam==RADEON_FAMILY_NI) {
+        uint32 c=rad_rreg32(rs,0x05bc);
+        DRAD("audio: DCE5 direct codec registers, DTO0_CNTL 0x%08lx, wallclock ratio code %lu",
+             (unsigned long)c,(unsigned long)(c&7));
+    }
     for (int p = 0; p < pins; p++)
         az_dump_pin(rs, p);
     for (int d = 0; d < 6; d++)
@@ -792,8 +817,8 @@ void rchip_audio_report(struct RChip *rc)
 void rchip_audio_after_modeset(struct RChip *rc)
 {
     static BOOL done;
-    if (done)
+    if (done && radeon_family_of_chip(rc->rs.chip)!=RADEON_FAMILY_NI)
         return;
     done = TRUE;
-    rchip_audio_display_dump(rc, "after the first mode set");
+    rchip_audio_display_dump(rc, "after mode set");
 }

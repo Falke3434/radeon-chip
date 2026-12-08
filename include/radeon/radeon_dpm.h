@@ -13,6 +13,7 @@
 #define RADEON_DPM_H
 
 #include "radeon/radeon_hw.h"
+#include "radeon/radeon_ni_mpll.h"
 
 #define RADEON_DPM_MAX_LEVELS 8
 
@@ -45,12 +46,18 @@ struct radeon_dpm_status {
     uint16 fan_t_min, fan_t_med, fan_t_high, fan_t_max;   /* 0.01 degrees C */
     uint16 fan_pwm_min, fan_pwm_med, fan_pwm_high;        /* 0.01 % */
     uint8  fan_t_hyst;              /* degrees C */
+    uint16 fan_min_rpm, fan_max_rpm; /* VBIOS display limits, not measurements */
+    uint32 ni_mpll_ref_khz, ni_mpll_count;
+    struct radeon_ni_mpll_entry ni_mpll[RADEON_NI_MPLL_MAX];
 };
 
 /* Linux radeon_pm_init() for SI (radeon.dpm=1): FirmwareInfo, thermal
  * controller, si_dpm_init, si_dpm_setup_asic (MC microcode), si_dpm_enable
  * (SMC started in the boot state).  idle(ctx) is called where Linux waits
  * for the rings to drain.  TRUE: DPM runs.  THIS WRITES TO THE GPU. */
+/* Reset path: old objects may only be used BEFORE restarting Exec. */
+void   radeon_dpm_si_forget(void);
+BOOL   radeon_dpm_si_shutdown(struct RadeonState *rs);
 BOOL   radeon_dpm_si_init(struct RadeonState *rs, void (*idle)(void *ctx), void *ctx);
 /* The display changed (mode set; m == NULL: CRTC off).  The first call
  * does Linux radeon_pm_late_init (thermal range, first switch to the
@@ -65,7 +72,7 @@ BOOL   radeon_dpm_si_rlc(struct RadeonState *rs, volatile uint32 *buf_cpu, uint6
 void   radeon_dpm_si_reset_prep(struct RadeonState *rs); /* 0.61: PG/CG off, RLC stop (GPU reset) */
 void   radeon_dpm_si_late(struct RadeonState *rs);     /* end of modeset init, before any mode set */
 void   radeon_dpm_si_display(struct RadeonState *rs, int crtc, const struct radeon_mode *m);
-/* Linux sysfs power_dpm_force_performance_level: 0 auto, 1 high, 2 low */
+/* Linux sysfs power_dpm_force_performance_level: 0 auto, 1 low, 2 high */
 BOOL   radeon_dpm_si_force(struct RadeonState *rs, uint32 level);
 /* Tables and settings (no register access apart from the current level) */
 void   radeon_dpm_si_status(struct RadeonState *rs, struct radeon_dpm_status *st);

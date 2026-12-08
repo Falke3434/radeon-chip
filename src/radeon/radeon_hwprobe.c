@@ -121,9 +121,10 @@ static void wring_init(struct RadeonState *rs, struct wring *w, uint32 cntl_reg,
     memset(w, 0, sizeof(*w));
     w->cntl_reg = cntl_reg; w->rptr_reg = rptr_reg; w->wptr_reg = wptr_reg;
     if (cp) {
-        w->on = TRUE;                           /* CP ring: size 8 << log2 bytes */
+        w->on = c != 0xffffffffu && (c & 0x3f) != 0;
+        if (rs->chip == CHIP_CAYMAN && (rad_rreg32(rs, 0x86d8) & 0x14000000u)) w->on = FALSE;
         w->unit = 1;
-        w->size_dw = (uint32)(((uint64)8 << (c & 0x3F)) / 4);
+        w->size_dw = w->on && (c & 0x3f) < 22 ? 2u << (c & 0x3f) : 0;
     } else {
         w->on = (c & 1) != 0;                   /* DMA ring: 4 << log2 bytes, pointers in bytes */
         w->unit = 4;
@@ -162,10 +163,12 @@ static void watch_gpu(struct RadeonState *rs)
     unsigned long lvl[16];
     unsigned sec = 0, k;
     BOOL si = rs->chip >= CHIP_TAHITI && rs->chip <= CHIP_HAINAN;
+    BOOL ni = rs->chip==CHIP_CAYMAN;
+    const struct RChipInfo *info = radeon_probe_driver_info(rs);
     uint32 ref = 0;
 
-    if (si && !radeon_atom_ref_clock(rs, &ref))
-        ref = 27000;
+    if ((si || ni) && !radeon_atom_ref_clock(rs, &ref))
+        ref = info && info->ref_khz ? info->ref_khz : 27000;
     for (k = 0; k < 16; k++) lvl[k] = 0;
 
     if (!radeon_time_open(rs->IExec) || !radeon_jiffies()) {
@@ -182,7 +185,7 @@ static void watch_gpu(struct RadeonState *rs)
         wring_sample(rs, &cp); wring_sample(rs, &d0); wring_sample(rs, &d1);
         samples++;
         if (rad_rreg32(rs, W_GRBM) & 0x80000000u) busy++;
-        if (si) lvl[(rad_rreg32(rs, 0x798) >> 4) & 0xf]++;     /* current DPM level */
+        if (si || ni) lvl[(rad_rreg32(rs, ni?0x66c:0x798) >> 4) & 0xf]++;     /* current DPM level */
         now = radeon_jiffies();
         if (now >= next) {
             char a[64], b[64], c[64];
@@ -191,7 +194,7 @@ static void watch_gpu(struct RadeonState *rs)
             wring_line(&d1, "DMA1", c, sizeof c);
             DRAD("watch: %us: busy %lu%% (%lu samples);%s;%s;%s", ++sec,
                  samples ? busy * 100 / samples : 0, samples, a, b, c);
-            if (si) {
+            if (si || ni) {
                 struct radeon_si_live lv;
                 char pl[96];
                 size_t p = 0;
@@ -204,16 +207,29 @@ static void watch_gpu(struct RadeonState *rs)
                 /* memory clock: the level's value from radeon.chip's info block
                  * (what Linux reports); the MPLL decode only fits the boot setting */
                 {
-                    struct RChipInfo *in = (struct RChipInfo *)rs->IExec->FindNamedMemory(
-                        RCHIP_INFO_SPACE, RCHIP_INFO_NAME);
+                    const struct RChipInfo *in = radeon_probe_driver_info(rs);
                     unsigned long mk = (unsigned long)lv.mclk_khz / 1000;
                     const char *src = "MPLL, boot setting only";
-                    if (in && in->magic == RCHIP_INFO_MAGIC && in->version >= 2 && in->dpm_state == 1 &&
+                    if (in && in->dpm_state == 1 &&
                         lv.cur_level < in->dpm_n_levels && lv.cur_level < 8) {
                         mk = (unsigned long)in->dpm_level[lv.cur_level].mclk / 1000;
                         src = "level table";
                     }
-                    DRAD("watch: %us: dpm: time per level %s; now level %lu (target %lu), engine %lu MHz (SPLL), "
+                    if (ni) {
+                        uint32 ad=rad_rreg32(rs,0x624),ad2=rad_rreg32(rs,0x628),dq=rad_rreg32(rs,0x62c),dq2=rad_rreg32(rs,0x630);
+                        uint32 live=0;
+                        if (ad==rad_rreg32(rs,0x624) && ad2==rad_rreg32(rs,0x628) && dq==rad_rreg32(rs,0x62c) && dq2==rad_rreg32(rs,0x630))
+                            live=rchip_info_ni_mclk(in,ad,ad2,dq,dq2);
+                        if (live) DRAD("watch: %us: NI MCLK %lu.%03lu MHz (live PLL decode/match)",sec,(unsigned long)(live/1000),(unsigned long)(live%1000));
+                        else DRAD("watch: %us: NI MCLK PLL decode/match unavailable",sec);
+                        if (in && in->dpm_state==1 && lv.cur_level<in->dpm_n_levels && lv.cur_level<8)
+                            DRAD("watch: %us: NI DPM %s; levels %s; current %lu target %lu; SCLK %lu kHz, MCLK %lu MHz, VDDC %lu mV, VDDCI %lu mV (level table), %ld C, fan n/a",
+                                 sec,in->dpm_forced==2?"high":in->dpm_forced==1?"low":"auto",pl,
+                                 (unsigned long)lv.cur_level,(unsigned long)lv.target_level,(unsigned long)lv.sclk_khz,mk,
+                                 (unsigned long)in->dpm_level[lv.cur_level].vddc,(unsigned long)in->dpm_level[lv.cur_level].vddci,(long)lv.temp_c);
+                        else DRAD("watch: %us: NI levels %s; current %lu target %lu; SCLK %lu kHz, MCLK/voltage/fan unavailable, %ld C",
+                                  sec,pl,(unsigned long)lv.cur_level,(unsigned long)lv.target_level,(unsigned long)lv.sclk_khz,(long)lv.temp_c);
+                    } else DRAD("watch: %us: dpm: time per level %s; now level %lu (target %lu), engine %lu MHz (SPLL), "
                          "memory %lu MHz (%s), %ld C, fan %ld%%", sec, pl, (unsigned long)lv.cur_level,
                          (unsigned long)lv.target_level, (unsigned long)lv.sclk_khz / 1000,
                          mk, src, (long)lv.temp_c, (long)lv.fan_pct);
@@ -256,6 +272,19 @@ static void bench_reads(struct RadeonState *rs)
     free(ram);
 }
 
+const struct RChipInfo *radeon_probe_driver_info(struct RadeonState *rs)
+{
+    const struct RChipInfo *in;
+    uint8 b = 0, d = 0, f = 0;
+    if (!rs || !rs->IExec || !rs->IExec->FindNamedMemory || !rs->pci || !rs->shared)
+        return NULL;
+    in = (const struct RChipInfo *)rs->IExec->FindNamedMemory(RCHIP_INFO_SPACE, RCHIP_INFO_NAME);
+    if (!rchip_info_valid(in) || in->vendor != rs->vendor || in->device != rs->device)
+        return NULL;
+    rs->pci->GetAddress(&b, &d, &f);
+    return in->bus == b && in->dev == d && in->fn == f ? in : NULL;
+}
+
 BOOL radeon_hw_probe(struct RadeonState *rs, uint16 want_device,
                      const char *rom_path, enum radeon_family chip_override)
 {
@@ -266,6 +295,12 @@ BOOL radeon_hw_probe(struct RadeonState *rs, uint16 want_device,
     if (!radeon_pci_open(rs, want_device))
         return FALSE;
 
+    {
+        const struct RChipInfo *in = radeon_probe_driver_info(rs);
+        if (in) DRAD("active driver: %s %s (PCI %u:%u.%u)", rchip_info_module(in),
+                     in->driver, (unsigned)in->bus, (unsigned)in->dev, (unsigned)in->fn);
+        else DRAD("active driver: %s", rs->shared ? "external or unknown (no matching Radeon-Skeleton info block)" : "none (probe has exclusive access)");
+    }
     if (!radeon_hw_setup_regs(rs, chip_override, &unsupported)) {
         if (unsupported)
             return TRUE;    /* PCI part worked; report that */

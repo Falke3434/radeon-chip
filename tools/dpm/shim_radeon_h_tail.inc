@@ -84,7 +84,7 @@ enum pci_bus_speed pcie_get_speed_cap(struct pci_dev *dev);
 /* radeon.h struct radeon_ring / radeon_irq: the members the DPM code reads */
 #define RADEON_NUM_RINGS 8
 struct radeon_ring { bool ready; };
-struct radeon_irq { bool dpm_thermal; };
+struct radeon_irq { bool dpm_thermal; bool installed; };
 
 /* radeon.h struct radeon_asic: the hooks the DPM code calls (filled in as
  * Linux radeon_asic.c si_asic does, see radeon_si_dpm_glue.c) */
@@ -171,6 +171,13 @@ void radeon_dpm_wreg(struct radeon_device *rdev, u32 reg, u32 v);
 #define WREG32(reg, v) radeon_dpm_wreg(rdev, (reg), (v))
 #define RREG32_PCIE_PORT(reg) r600_pciep_rreg(rdev, (reg))
 #define WREG32_PCIE_PORT(reg, v) r600_pciep_wreg(rdev, (reg), (v))
+/* NI CG indirect access, serialized by the caller's engine mutex. */
+static inline u32 eg_cg_rreg(struct radeon_device *rdev, u32 reg) { radeon_dpm_wreg(rdev, 0x8f8, reg & 0xffff); return radeon_dpm_rreg(rdev, 0x8fc); }
+static inline void eg_cg_wreg(struct radeon_device *rdev, u32 reg, u32 v) { radeon_dpm_wreg(rdev, 0x8f8, reg & 0xffff); radeon_dpm_wreg(rdev, 0x8fc, v); }
+#define RREG32_CG(reg) eg_cg_rreg(rdev, (reg))
+#define WREG32_CG(reg,v) eg_cg_wreg(rdev, (reg), (v))
+/* DPM thermal IRQ is not installed on NI; do not advertise it. */
+static inline void radeon_irq_set(struct radeon_device *rdev) { (void)rdev; }
 #define RREG32_SMC(reg) tn_smc_rreg(rdev, (reg))
 #define WREG32_SMC(reg, v) tn_smc_wreg(rdev, (reg), (v))
 u32 tn_smc_rreg(struct radeon_device *rdev, u32 reg);

@@ -1,0 +1,293 @@
+--- a/lx_ni_dpm.c
++++ b/lx_ni_dpm.c
+@@ -1010,7 +1010,8 @@
+ 
+ 	ret = ni_patch_single_dependency_table_based_on_leakage(rdev,
+ 								&rdev->pm.dpm.dyn_state.vddc_dependency_on_sclk);
+-
++	if (ret)
++		return ret;
+ 	ret = ni_patch_single_dependency_table_based_on_leakage(rdev,
+ 								&rdev->pm.dpm.dyn_state.vddc_dependency_on_mclk);
+ 	return ret;
+@@ -1049,7 +1050,7 @@
+ 		0 : -EINVAL;
+ }
+ 
+-int ni_dpm_force_performance_level(struct radeon_device *rdev,
++static int ni_force_level_raw(struct radeon_device *rdev,
+ 				   enum radeon_dpm_forced_level level)
+ {
+ 	if (level == RADEON_DPM_FORCED_LEVEL_HIGH) {
+@@ -1070,10 +1071,28 @@
+ 
+ 		if (ni_send_msg_to_smc_with_parameter(rdev, PPSMC_MSG_SetEnabledLevels, 0) != PPSMC_Result_OK)
+ 			return -EINVAL;
+-	}
+-
++	} else {
++		return -EINVAL;
++	}
++	return 0;
++}
++
++/* Do not publish a partially accepted mode. If recovery is refused, no
++ * subsequent PM request may assume that the previous mode is still active. */
++int ni_dpm_force_performance_level(struct radeon_device *rdev,
++                                   enum radeon_dpm_forced_level level)
++{
++	enum radeon_dpm_forced_level old = rdev->pm.dpm.forced_level;
++	if (!rdev->pm.dpm_enabled || level > RADEON_DPM_FORCED_LEVEL_HIGH)
++		return -EINVAL;
++	if (ni_force_level_raw(rdev, level)) {
++		if (ni_force_level_raw(rdev, old)) {
++			rdev->pm.dpm_enabled = false;
++			DRM_ERROR("NI forced-level rollback refused; PM state unknown\n");
++		}
++		return -EINVAL;
++	}
+ 	rdev->pm.dpm.forced_level = level;
+-
+ 	return 0;
+ }
+ 
+@@ -3607,8 +3626,10 @@
+ 	}
+ 	if (eg_pi->dynamic_ac_timing) {
+ 		ret = ni_initialize_mc_reg_table(rdev);
+-		if (ret)
+-			eg_pi->dynamic_ac_timing = false;
++		if (ret) {
++			DRM_ERROR("NI memory timing initialization failed\n");
++			return ret;
++		}
+ 	}
+ 	if (pi->dynamic_ss)
+ 		cypress_enable_spread_spectrum(rdev, true);
+@@ -3738,9 +3759,9 @@
+ 	ni_update_current_ps(rdev, boot_ps);
+ }
+ 
+-static int ni_power_control_set_level(struct radeon_device *rdev)
+-{
+-	struct radeon_ps *new_ps = rdev->pm.dpm.requested_ps;
++static int ni_power_control_set_level(struct radeon_device *rdev,
++                                      struct radeon_ps *new_ps) 
++{
+ 	int ret;
+ 
+ 	ret = ni_restrict_performance_levels_before_switch(rdev);
+@@ -3775,11 +3796,10 @@
+ 	return 0;
+ }
+ 
+-int ni_dpm_set_power_state(struct radeon_device *rdev)
++static int ni_program_power_state(struct radeon_device *rdev,
++                                   struct radeon_ps *new_ps, struct radeon_ps *old_ps)
+ {
+ 	struct evergreen_power_info *eg_pi = evergreen_get_pi(rdev);
+-	struct radeon_ps *new_ps = &eg_pi->requested_rps;
+-	struct radeon_ps *old_ps = &eg_pi->current_rps;
+ 	int ret;
+ 
+ 	ret = ni_restrict_performance_levels_before_switch(rdev);
+@@ -3845,13 +3865,41 @@
+ 	}
+ 
+ 	/* update tdp */
+-	ret = ni_power_control_set_level(rdev);
++	ret = ni_power_control_set_level(rdev, new_ps);
+ 	if (ret) {
+ 		DRM_ERROR("ni_power_control_set_level failed\n");
+ 		return ret;
+ 	}
+ 
+ 	return 0;
++}
++
++/* Recover the last acknowledged state, including timing and TDP tables.
++ * A failed resume is not a license to send more state-table commands.
++ * This path is not a rollback of the initial DPM enable sequence. */
++int ni_dpm_set_power_state(struct radeon_device *rdev)
++{
++	struct evergreen_power_info *eg_pi = evergreen_get_pi(rdev);
++	struct radeon_ps *new_ps = &eg_pi->requested_rps;
++	struct radeon_ps *old_ps = &eg_pi->current_rps;
++	enum radeon_dpm_forced_level level = rdev->pm.dpm.forced_level;
++	int ret;
++	if (!rdev->pm.dpm_enabled)
++		return -EINVAL;
++	ret = ni_program_power_state(rdev, new_ps, old_ps);
++	if (!ret)
++		return 0;
++	/* Halt may have succeeded before the table upload failed. */
++	if (!rv770_is_smc_running(rdev) ||
++	    ((RREG32(0x208) & (1u << 2)/* rv770d.h: SMC_IO.STOP_MODE */) && rv770_resume_smc(rdev)) ||
++	    ni_program_power_state(rdev, old_ps, new_ps) ||
++	    ni_force_level_raw(rdev, level)) {
++		rdev->pm.dpm_enabled = false;
++		DRM_ERROR("NI state rollback refused; PM state unknown\n");
++	} else {
++		DRM_ERROR("NI state change refused; previous state reprogrammed\n");
++	}
++	return ret;
+ }
+ 
+ void ni_dpm_post_set_power_state(struct radeon_device *rdev)
+@@ -3957,7 +4005,7 @@
+ 		eg_pi->ulv.pl = pl;
+ 	}
+ 
+-	if (pi->min_vddc_in_table > pl->vddc)
++	if (!pi->min_vddc_in_table || pi->min_vddc_in_table > pl->vddc)
+ 		pi->min_vddc_in_table = pl->vddc;
+ 
+ 	if (pi->max_vddc_in_table < pl->vddc)
+@@ -4019,7 +4067,9 @@
+ 			u8 *idx;
+ 			ps = kzalloc_obj(struct ni_ps);
+ 			if (ps == NULL) {
++                for (j=0;j<i;j++) kfree(rdev->pm.dpm.ps[j].ps_priv);
+ 				kfree(rdev->pm.dpm.ps);
++                rdev->pm.dpm.ps=NULL; rdev->pm.dpm.boot_ps=NULL; rdev->pm.dpm.uvd_ps=NULL;
+ 				return -ENOMEM;
+ 			}
+ 			rdev->pm.dpm.ps[i].ps_priv = ps;
+@@ -4092,7 +4142,9 @@
+ 	rdev->pm.dpm.dyn_state.vddc_dependency_on_dispclk.entries[3].clk = 72000;
+ 	rdev->pm.dpm.dyn_state.vddc_dependency_on_dispclk.entries[3].v = 900;
+ 
+-	ni_patch_dependency_tables_based_on_leakage(rdev);
++	ret = ni_patch_dependency_tables_based_on_leakage(rdev);
++	if (ret)
++		return ret;
+ 
+ 	if (rdev->pm.dpm.voltage_response_time == 0)
+ 		rdev->pm.dpm.voltage_response_time = R600_VOLTAGERESPONSETIME_DFLT;
+@@ -4101,7 +4153,7 @@
+ 
+ 	ret = radeon_atom_get_clock_dividers(rdev, COMPUTE_ENGINE_PLL_PARAM,
+ 					     0, false, &dividers);
+-	if (ret)
++	if (!ret)
+ 		pi->ref_div = dividers.ref_div + 1;
+ 	else
+ 		pi->ref_div = R600_REFERENCEDIVIDER_DFLT;
+--- a/lx_radeon_atombios.c
++++ b/lx_radeon_atombios.c
+@@ -1051,7 +1051,8 @@
+ 		args.v2.ucVoltageMode = 0;
+ 		args.v2.usVoltageLevel = 0;
+ 
+-		atom_execute_table(rdev->mode_info.atom_context, index, (uint32_t *)&args, sizeof(args));
++		if (atom_execute_table(rdev->mode_info.atom_context, index, (uint32_t *)&args, sizeof(args)) &&
++		    rdev->family == CHIP_CAYMAN) return -EINVAL;
+ 
+ 		*voltage = le16_to_cpu(args.v2.usVoltageLevel);
+ 		break;
+@@ -1060,7 +1061,8 @@
+ 		args.v3.ucVoltageMode = ATOM_GET_VOLTAGE_LEVEL;
+ 		args.v3.usVoltageLevel = cpu_to_le16(voltage_id);
+ 
+-		atom_execute_table(rdev->mode_info.atom_context, index, (uint32_t *)&args, sizeof(args));
++		if (atom_execute_table(rdev->mode_info.atom_context, index, (uint32_t *)&args, sizeof(args)) &&
++		    rdev->family == CHIP_CAYMAN) return -EINVAL;
+ 
+ 		*voltage = le16_to_cpu(args.v3.usVoltageLevel);
+ 		break;
+@@ -1100,7 +1102,8 @@
+ 		args.v2.ucVoltageMode = SET_ASIC_VOLTAGE_MODE_GET_GPIOMASK;
+ 		args.v2.usVoltageLevel = cpu_to_le16(voltage_level);
+ 
+-		atom_execute_table(rdev->mode_info.atom_context, index, (uint32_t *)&args, sizeof(args));
++		if (atom_execute_table(rdev->mode_info.atom_context, index, (uint32_t *)&args, sizeof(args)) &&
++		    rdev->family == CHIP_CAYMAN) return -EINVAL;
+ 
+ 		*gpio_mask = le32_to_cpu(*(u32 *)&args.v2);
+ 
+@@ -1108,7 +1111,8 @@
+ 		args.v2.ucVoltageMode = SET_ASIC_VOLTAGE_MODE_GET_GPIOVAL;
+ 		args.v2.usVoltageLevel = cpu_to_le16(voltage_level);
+ 
+-		atom_execute_table(rdev->mode_info.atom_context, index, (uint32_t *)&args, sizeof(args));
++		if (atom_execute_table(rdev->mode_info.atom_context, index, (uint32_t *)&args, sizeof(args)) &&
++		    rdev->family == CHIP_CAYMAN) return -EINVAL;
+ 
+ 		*gpio_value = le32_to_cpu(*(u32 *)&args.v2);
+ 		break;
+--- a/lx_radeon_pm.c
++++ b/lx_radeon_pm.c
+@@ -263,7 +263,12 @@
+ 	}
+ 
+ 	/* program the new power state */
+-	radeon_dpm_set_power_state(rdev);
++	ret = radeon_dpm_set_power_state(rdev);
++	if (ret && rdev->family == CHIP_CAYMAN) {
++		rdev->pm.dpm.requested_ps = rdev->pm.dpm.current_ps;
++		DRM_ERROR("NI state not committed (%d)\n", ret);
++		goto done;
++	}
+ 
+ 	/* update current power state */
+ 	rdev->pm.dpm.current_ps = rdev->pm.dpm.requested_ps;
+@@ -283,7 +288,9 @@
+ 			rdev->pm.dpm.forced_level = level;
+ 		} else {
+ 			/* otherwise, user selected level */
+-			radeon_dpm_force_performance_level(rdev, rdev->pm.dpm.forced_level);
++			ret = radeon_dpm_force_performance_level(rdev, rdev->pm.dpm.forced_level);
++			if (ret && rdev->family == CHIP_CAYMAN)
++				DRM_ERROR("NI forced level not restored (%d)\n", ret);
+ 		}
+ 	}
+ 
+--- a/lx_rv770_dpm.c
++++ b/lx_rv770_dpm.c
+@@ -204,14 +204,25 @@
+ {
+ 	if (rv770_send_msg_to_smc(rdev, PPSMC_MSG_Resume) != PPSMC_Result_OK)
+ 		return -EINVAL;
++    if (rdev->family == CHIP_CAYMAN) {
++        int i;
++        for (i=0;i<rdev->usec_timeout;i++) {
++            if (rv770_is_smc_running(rdev) && !(RREG32(SMC_IO)&SMC_STOP_MODE)) return 0;
++            udelay(1);
++        }
++        return -EINVAL;
++    }
+ 	return 0;
+ }
+ 
+ /* Linux rv770_dpm.c, line 1419 */
+ int rv770_set_sw_state(struct radeon_device *rdev)
+ {
+-	if (rv770_send_msg_to_smc(rdev, PPSMC_MSG_SwitchToSwState) != PPSMC_Result_OK)
++	if (rv770_send_msg_to_smc(rdev, PPSMC_MSG_SwitchToSwState) != PPSMC_Result_OK) {
+ 		DRM_DEBUG("rv770_set_sw_state failed\n");
++		if (rdev->family == CHIP_CAYMAN)
++			return -EINVAL;
++	}
+ 	return 0;
+ }
+ 
+--- a/lx_rv770_smc.c
++++ b/lx_rv770_smc.c
+@@ -447,14 +447,15 @@
+ 	PPSMC_Result result = PPSMC_Result_OK;
+ 
+ 	if (!rv770_is_smc_running(rdev))
+-		return result;
++		return rdev->family == CHIP_CAYMAN ? PPSMC_Result_Failed : result;
+ 
+ 	for (i = 0; i < rdev->usec_timeout; i++) {
+ 		if (RREG32(SMC_IO) & SMC_STOP_MODE)
+ 			break;
+ 		udelay(1);
+ 	}
+-
++	if (rdev->family == CHIP_CAYMAN && i == rdev->usec_timeout)
++		return PPSMC_Result_Failed;
+ 	return result;
+ }
+ 

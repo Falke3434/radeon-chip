@@ -1051,7 +1051,8 @@ int radeon_atom_get_max_vddc(struct radeon_device *rdev, u8 voltage_type,
 		args.v2.ucVoltageMode = 0;
 		args.v2.usVoltageLevel = 0;
 
-		atom_execute_table(rdev->mode_info.atom_context, index, (uint32_t *)&args, sizeof(args));
+		if (atom_execute_table(rdev->mode_info.atom_context, index, (uint32_t *)&args, sizeof(args)) &&
+		    rdev->family == CHIP_CAYMAN) return -EINVAL;
 
 		*voltage = le16_to_cpu(args.v2.usVoltageLevel);
 		break;
@@ -1060,7 +1061,8 @@ int radeon_atom_get_max_vddc(struct radeon_device *rdev, u8 voltage_type,
 		args.v3.ucVoltageMode = ATOM_GET_VOLTAGE_LEVEL;
 		args.v3.usVoltageLevel = cpu_to_le16(voltage_id);
 
-		atom_execute_table(rdev->mode_info.atom_context, index, (uint32_t *)&args, sizeof(args));
+		if (atom_execute_table(rdev->mode_info.atom_context, index, (uint32_t *)&args, sizeof(args)) &&
+		    rdev->family == CHIP_CAYMAN) return -EINVAL;
 
 		*voltage = le16_to_cpu(args.v3.usVoltageLevel);
 		break;
@@ -1100,7 +1102,8 @@ int radeon_atom_get_voltage_gpio_settings(struct radeon_device *rdev,
 		args.v2.ucVoltageMode = SET_ASIC_VOLTAGE_MODE_GET_GPIOMASK;
 		args.v2.usVoltageLevel = cpu_to_le16(voltage_level);
 
-		atom_execute_table(rdev->mode_info.atom_context, index, (uint32_t *)&args, sizeof(args));
+		if (atom_execute_table(rdev->mode_info.atom_context, index, (uint32_t *)&args, sizeof(args)) &&
+		    rdev->family == CHIP_CAYMAN) return -EINVAL;
 
 		*gpio_mask = le32_to_cpu(*(u32 *)&args.v2);
 
@@ -1108,7 +1111,8 @@ int radeon_atom_get_voltage_gpio_settings(struct radeon_device *rdev,
 		args.v2.ucVoltageMode = SET_ASIC_VOLTAGE_MODE_GET_GPIOVAL;
 		args.v2.usVoltageLevel = cpu_to_le16(voltage_level);
 
-		atom_execute_table(rdev->mode_info.atom_context, index, (uint32_t *)&args, sizeof(args));
+		if (atom_execute_table(rdev->mode_info.atom_context, index, (uint32_t *)&args, sizeof(args)) &&
+		    rdev->family == CHIP_CAYMAN) return -EINVAL;
 
 		*gpio_value = le32_to_cpu(*(u32 *)&args.v2);
 		break;

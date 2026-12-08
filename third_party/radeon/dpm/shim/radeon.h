@@ -17,6 +17,7 @@
 #define RADEON_DPM_SHIM_RADEON_H
 
 #include "radeon_family.h"
+#include "radeon/radeon_build_family.h"
 #include "radeon_reg.h"		/* as Linux radeon.h */
 
 /* ---- byte order (kernel: __BIG_ENDIAN only on big-endian targets) ---- */
@@ -90,9 +91,9 @@ void radeon_dpm_warn(const char *file, int line);
 #undef DRM_ERROR
 #undef DRM_INFO
 #undef pr_info
-#define DRM_ERROR(fmt, ...)         RADEON_ATOM_LOG("[radeon.chip] dpm: ERROR " fmt, ##__VA_ARGS__)
-#define DRM_INFO(fmt, ...)          RADEON_ATOM_LOG("[radeon.chip] dpm: " fmt, ##__VA_ARGS__)
-#define pr_info(fmt, ...)           RADEON_ATOM_LOG("[radeon.chip] dpm: " fmt, ##__VA_ARGS__)
+#define DRM_ERROR(fmt, ...)         RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: ERROR " fmt, ##__VA_ARGS__)
+#define DRM_INFO(fmt, ...)          RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: " fmt, ##__VA_ARGS__)
+#define pr_info(fmt, ...)           RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: " fmt, ##__VA_ARGS__)
 #define KERN_ERR      ""
 #define KERN_CONT     ""
 #define pr_cont(fmt, ...)           RADEON_ATOM_LOG(fmt, ##__VA_ARGS__)
@@ -101,13 +102,15 @@ void radeon_dpm_warn(const char *file, int line);
 /* DRM_DEBUG: compiled out as in a non-debug kernel, arguments still used */
 #undef DRM_DEBUG
 #define DRM_DEBUG(fmt, ...)         do { if (0) RADEON_ATOM_LOG(fmt, ##__VA_ARGS__); } while (0)
-#define DRM_DEBUG_KMS(fmt, ...)     RADEON_ATOM_LOG("[radeon.chip] dpm: " fmt, ##__VA_ARGS__)
+#define DRM_DEBUG_KMS(fmt, ...)     RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: " fmt, ##__VA_ARGS__)
+#define rdev_to_drm(rdev) ((struct drm_device *)0)
+#define drm_dbg_kms(dev, fmt, ...) do { (void)(dev); DRM_DEBUG(fmt, ##__VA_ARGS__); } while (0)
 #define DRM_DEBUG_DRIVER(fmt, ...)  do {} while (0)
-#define DRM_WARN(fmt, ...)          RADEON_ATOM_LOG("[radeon.chip] dpm: WARNING " fmt, ##__VA_ARGS__)
-#define pr_err(fmt, ...)            RADEON_ATOM_LOG("[radeon.chip] dpm: ERROR " fmt, ##__VA_ARGS__)
-#define pr_warn(fmt, ...)           RADEON_ATOM_LOG("[radeon.chip] dpm: WARNING " fmt, ##__VA_ARGS__)
-#define dev_err(d, fmt, ...)        RADEON_ATOM_LOG("[radeon.chip] dpm: ERROR " fmt, ##__VA_ARGS__)
-#define dev_info(d, fmt, ...)       RADEON_ATOM_LOG("[radeon.chip] dpm: " fmt, ##__VA_ARGS__)
+#define DRM_WARN(fmt, ...)          RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: WARNING " fmt, ##__VA_ARGS__)
+#define pr_err(fmt, ...)            RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: ERROR " fmt, ##__VA_ARGS__)
+#define pr_warn(fmt, ...)           RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: WARNING " fmt, ##__VA_ARGS__)
+#define dev_err(d, fmt, ...)        RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: ERROR " fmt, ##__VA_ARGS__)
+#define dev_info(d, fmt, ...)       RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: " fmt, ##__VA_ARGS__)
 
 /* locks: the DPM code runs in the chip's init path and in calls that hold
  * the accel mutex (see radeon_si_dpm_glue.c) */
@@ -127,7 +130,7 @@ struct i2c_board_info { char type[20]; unsigned short addr; };
 
 /* debugfs output (si_dpm_debugfs_print_current_performance_level) */
 struct seq_file;
-#define seq_printf(m, fmt, ...)           RADEON_ATOM_LOG("[radeon.chip] dpm: " fmt, ##__VA_ARGS__)
+#define seq_printf(m, fmt, ...)           RADEON_ATOM_LOG("[" RAD_BUILD_MODULE "] dpm: " fmt, ##__VA_ARGS__)
 
 #define PCI_VENDOR_ID_ATI 0x1002
 
@@ -1216,7 +1219,7 @@ enum pci_bus_speed pcie_get_speed_cap(struct pci_dev *dev);
 /* radeon.h struct radeon_ring / radeon_irq: the members the DPM code reads */
 #define RADEON_NUM_RINGS 8
 struct radeon_ring { bool ready; };
-struct radeon_irq { bool dpm_thermal; };
+struct radeon_irq { bool dpm_thermal; bool installed; };
 
 /* radeon.h struct radeon_asic: the hooks the DPM code calls (filled in as
  * Linux radeon_asic.c si_asic does, see radeon_si_dpm_glue.c) */
@@ -1303,6 +1306,13 @@ void radeon_dpm_wreg(struct radeon_device *rdev, u32 reg, u32 v);
 #define WREG32(reg, v) radeon_dpm_wreg(rdev, (reg), (v))
 #define RREG32_PCIE_PORT(reg) r600_pciep_rreg(rdev, (reg))
 #define WREG32_PCIE_PORT(reg, v) r600_pciep_wreg(rdev, (reg), (v))
+/* NI CG indirect access, serialized by the caller's engine mutex. */
+static inline u32 eg_cg_rreg(struct radeon_device *rdev, u32 reg) { radeon_dpm_wreg(rdev, 0x8f8, reg & 0xffff); return radeon_dpm_rreg(rdev, 0x8fc); }
+static inline void eg_cg_wreg(struct radeon_device *rdev, u32 reg, u32 v) { radeon_dpm_wreg(rdev, 0x8f8, reg & 0xffff); radeon_dpm_wreg(rdev, 0x8fc, v); }
+#define RREG32_CG(reg) eg_cg_rreg(rdev, (reg))
+#define WREG32_CG(reg,v) eg_cg_wreg(rdev, (reg), (v))
+/* DPM thermal IRQ is not installed on NI; do not advertise it. */
+static inline void radeon_irq_set(struct radeon_device *rdev) { (void)rdev; }
 #define RREG32_SMC(reg) tn_smc_rreg(rdev, (reg))
 #define WREG32_SMC(reg, v) tn_smc_wreg(rdev, (reg), (v))
 u32 tn_smc_rreg(struct radeon_device *rdev, u32 reg);

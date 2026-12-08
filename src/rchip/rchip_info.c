@@ -9,12 +9,15 @@
  */
 #include "rchip/rchip.h"
 #include "radeon/radeon_dpm.h"
+#include "radeon/radeon_cayman_raster.h"
 #include "rchip/rchip_info.h"
 #include <proto/exec.h>
 #include <exec/exectags.h>
 #include <interfaces/expansion.h>
 
 static struct RChipInfo *g_info;
+
+void rchip_info_forget(void) { g_info = NULL; }
 
 static void scopy(char *d, const char *s, uint32 n)
 {
@@ -115,6 +118,81 @@ void rchip_info_mode(const struct radeon_mode *m)
         ? (uint32)(((uint64)m->clock * 10000) / ((uint32)m->htotal * m->vtotal)) : 0;
 }
 
+void rchip_info_display_control_ready(BOOL ready)
+{
+    if (g_info) {
+        g_info->display_control_ready = ready ? 1u : 0u;
+        __asm__ volatile("sync" ::: "memory");
+    }
+}
+
+void rchip_info_display_update(struct RChip *rc)
+{
+    struct RChipInfo *in = g_info;
+    int n;
+    if (!in || !rc) return;
+    if (rc->accel_mutex) rc->IExec->MutexObtain(rc->accel_mutex);
+    n = radeon_kms_connector_count();
+    if (n < 0) n = 0;
+    if (n > RCHIP_DISPLAY_MAX_CONNECTORS) n = RCHIP_DISPLAY_MAX_CONNECTORS;
+    in->display_count = (uint32)n;
+    in->display_active = 0xffffffffu;
+    for (int i = 0; i < RCHIP_DISPLAY_MAX_CONNECTORS; i++) {
+        struct RChipDisplayInfo *d = &in->display[i];
+        if (i < n) {
+            struct radeon_connector_info c;
+            if (radeon_kms_get_connector_info(i, &c)) {
+                d->conn_id = c.conn_id;
+                d->manufacturer = c.manufacturer;
+                d->product = c.product;
+                d->reserved = 0;
+                d->max_clock_khz = c.max_clock_khz;
+                d->type = c.type;
+                d->hpd = c.hpd;
+                d->connected = c.connected;
+                d->edid_valid = c.edid_valid;
+                d->active = c.active;
+                d->digital = c.digital;
+                d->is_hdmi = c.is_hdmi;
+                d->edid_blocks = c.edid_blocks;
+                scopy(d->connector, c.connector, sizeof(d->connector));
+                scopy(d->monitor, c.monitor, sizeof(d->monitor));
+                if (c.active) in->display_active = (uint32)i;
+                continue;
+            }
+        }
+        {
+            uint8 *p = (uint8 *)d;
+            for (uint32 j = 0; j < sizeof(*d); j++) p[j] = 0;
+        }
+    }
+    if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
+    __asm__ volatile("sync" ::: "memory");
+    in->display_generation++;
+}
+
+void rchip_info_display_process(struct RChip *rc)
+{
+    struct RChipInfo *in = g_info;
+    uint32 req, result = RCHIP_DISPLAY_RESULT_FAILED;
+    if (!in || !rc || rc->resetting) return;
+    req = in->display_request;
+    if (!req) return;
+    in->display_request = 0;
+    in->display_result = RCHIP_DISPLAY_RESULT_PENDING;
+    if (req == RCHIP_DISPLAY_REQ_REFRESH) {
+        BOOL ok;
+        if (rc->accel_mutex) rc->IExec->MutexObtain(rc->accel_mutex);
+        ok = radeon_kms_refresh_connectors(&rc->rs);
+        if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
+        result = ok ? RCHIP_DISPLAY_RESULT_OK : RCHIP_DISPLAY_RESULT_FAILED;
+    } else if (req <= RCHIP_DISPLAY_MAX_CONNECTORS) {
+        result = rchip_display_select_connector(rc, (int)req - 1);
+    }
+    rchip_info_display_update(rc);
+    in->display_result = result;
+}
+
 /* 0.60: the DPM tables (after DPM was started or changed state) */
 void rchip_dpm_info(struct RChip *rc)
 {
@@ -124,6 +202,10 @@ void rchip_dpm_info(struct RChip *rc)
     if (!in || !rc)
         return;
     radeon_dpm_si_status(&rc->rs, &st);
+    in->ni_mpll_count = 0;
+    in->ni_mpll_ref_khz = st.ni_mpll_ref_khz;
+    for (i=0;i<RADEON_NI_MPLL_MAX;i++) in->ni_mpll[i]=st.ni_mpll[i];
+    in->ni_mpll_count = st.ni_mpll_count;
     in->dpm_state = st.state;
     in->dpm_num_ps = st.num_ps;
     in->dpm_ps_class = st.ps_class;
@@ -152,6 +234,8 @@ void rchip_dpm_info(struct RChip *rc)
     in->fan_none = (uint8)st.no_fan;
     in->fan_ucode = (uint8)st.ucode_fan;
     in->fan_pulses = st.fan_pulses;
+    in->fan_min_rpm = st.fan_min_rpm;
+    in->fan_max_rpm = st.fan_max_rpm;
     in->fan_t_hyst = st.fan_t_hyst;
     in->fan_t_min = st.fan_t_min;
     in->fan_t_med = st.fan_t_med;
@@ -172,6 +256,13 @@ void rchip_dpm_info(struct RChip *rc)
     in->pp_states = rc->rs.clk.pp_states;
     in->sclk = rc->rs.clk.sclk;
     in->mclk = rc->rs.clk.mclk;
+    if (rc->rs.chip==CHIP_CAYMAN && st.state==RADEON_DPM_ACTIVE) {
+        uint32 cur = radeon_dpm_si_current_level(&rc->rs);
+        in->vddc = cur < in->dpm_n_levels ? in->dpm_level[cur].vddc :
+                   (!in->dpm_n_levels && cur==0 ? st.boot_vddc_mv : 0);
+        in->vddci = cur < in->dpm_n_levels ? in->dpm_level[cur].vddci :
+                    (!in->dpm_n_levels && cur==0 ? st.boot_vddci_mv : 0);
+    }
 }
 
 void rchip_info_rm(uint32 contexts, uint32 buffers, uint32 refused, uint32 gtt_kb,
@@ -218,6 +309,7 @@ void rchip_info_publish(struct RChip *rc)
     in->size = sizeof(*in);
     in->version = RCHIP_INFO_VERSION;
     scopy(in->driver, RCHIP_VERSION, sizeof(in->driver));
+    scopy(in->module, RCHIP_LIB_NAME, sizeof(in->module));
 
     in->vendor = rs->vendor;
     in->device = rs->device;
@@ -233,7 +325,7 @@ void rchip_info_publish(struct RChip *rc)
     scopy(in->family, radeon_family_name(rs->family), sizeof(in->family));
 
     in->features = (rc->kms ? RCHIP_F_KMS : 0) | (rc->accel ? RCHIP_F_DMA : 0) |
-                   (rc->gfx ? RCHIP_F_GFX : 0) | (rc->gfx2d ? RCHIP_F_GFX2D : 0) |
+                   (rc->gfx ? RCHIP_F_GFX : 0) | ((rc->gfx2d || (rc->rs.chip==CHIP_CAYMAN && rc->accel && radeon_cayman_raster_modes(rs)==NI_RASTER_ALL)) ? RCHIP_F_GFX2D : 0) |
                    (rc->gart ? RCHIP_F_GART : 0) | (rc->rm ? RCHIP_F_RM : 0);
     if (rs->pci) {
         UBYTE b = 0, d = 0, f = 0;
@@ -304,11 +396,14 @@ void rchip_info_publish(struct RChip *rc)
     }
     rchip_rm_info();
     rchip_dpm_info(rc);
+    rchip_info_display_update(rc);
+    __asm__ volatile("sync" ::: "memory");
     in->magic = RCHIP_INFO_MAGIC;       /* last: the block is complete */
-    DCHIP("info: %s/%s published for tools (%lu bytes): VBIOS %s, engine %lu MHz, memory %lu MHz, "
-          "VDDC %lu mV, VDDCI %lu mV", RCHIP_INFO_SPACE, RCHIP_INFO_NAME, (unsigned long)sizeof(*in),
+    DCHIP("info: active driver %s %s; %s/%s published for tools (%lu bytes): VBIOS %s, engine %lu MHz, memory %lu MHz, "
+          "VDDC %lu mV, VDDCI %lu mV%s", RCHIP_LIB_NAME, RCHIP_VERSION, RCHIP_INFO_SPACE, RCHIP_INFO_NAME, (unsigned long)sizeof(*in),
           in->vbios_name[0] ? in->vbios_name : "?", (unsigned long)(in->sclk / 1000),
-          (unsigned long)(in->mclk / 1000), (unsigned long)in->vddc, (unsigned long)in->vddci);
+          (unsigned long)(in->mclk / 1000), (unsigned long)in->vddc, (unsigned long)in->vddci,
+          rs->chip==CHIP_CAYMAN && in->dpm_state==1 ? " (DPM level table, not measured)" : "");
 }
 
 /* 0.60f: where a tool asks for a DPM performance level (rchip_dpm.c) */

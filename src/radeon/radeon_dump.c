@@ -240,6 +240,10 @@ static void dump_cp(const struct RadeonState *rs)
              (me & (1u << 24)) ? "halted" : "running", (unsigned long)me);
     else
         DRAD("CP: CP_ME_CNTL 0x%08lx", (unsigned long)me);
+    if (rs->chip == CHIP_CAYMAN && ((me & 0x14000000u) || !(cntl & 0x3fu))) {
+        DRAD("CP ring 0: inactive (halted or unconfigured)");
+        return;
+    }
     /* BUF_SWAP field: sid.h/cikd.h define only BUF_SWAP_32BIT (2 << 16),
      * which Linux sets on big-endian hosts */
     uint32 sw = (cntl >> 16) & 3;

@@ -27,8 +27,8 @@
  * Left out, compared with Linux:
  *   - spread spectrum (Linux turns it off before programming a PLL and
  *     back on afterwards when the VBIOS lists it; here it stays off),
- *   - HDMI/DP audio and infoframes: TMDS outputs run in DVI mode, which
- *     is what Linux does with radeon.audio=0,
+ *   - audio playback / HDA streaming: no OS audio driver. Display-side
+ *     HDMI packet setup is implemented for DCE5/6/8; DP for DCE6/8,
  *   - FMT dithering/truncation (8-bit framebuffer: nothing to truncate),
  *   - line buffer split and display watermarks: the firmware values are
  *     kept (one display, no scaling); 0.60: with DPM running the Linux
@@ -42,10 +42,17 @@
 
 #ifndef RADEON_HAVE_ATOM
 
+void radeon_kms_forget(void) {}
+
 BOOL radeon_kms_init(struct RadeonState *rs, int crtc)
 { (void)rs; (void)crtc; DRAD("mode setting needs atom.c (make ATOM=1)"); return FALSE; }
 int radeon_kms_mode_count(void) { return 0; }
 const struct radeon_mode *radeon_kms_get_mode(int i) { (void)i; return NULL; }
+const struct radeon_mode *radeon_kms_find_mode(uint32 w, uint32 h) { (void)w; (void)h; return NULL; }
+int radeon_kms_connector_count(void) { return 0; }
+BOOL radeon_kms_get_connector_info(int i, struct radeon_connector_info *out) { (void)i; (void)out; return FALSE; }
+BOOL radeon_kms_refresh_connectors(struct RadeonState *rs) { (void)rs; return FALSE; }
+BOOL radeon_kms_select_connector(struct RadeonState *rs, int i) { (void)rs; (void)i; return FALSE; }
 BOOL radeon_kms_set_mode(struct RadeonState *rs, const struct radeon_mode *m)
 { (void)rs; (void)m; return FALSE; }
 int radeon_kms_get_edid(const uint8 **edid) { if (edid) *edid = NULL; return 0; }
@@ -53,12 +60,15 @@ BOOL radeon_kms_mode_valid(const struct radeon_mode *m) { (void)m; return FALSE;
 BOOL radeon_kms_dpms(struct RadeonState *rs, BOOL on) { (void)rs; (void)on; return FALSE; }
 BOOL radeon_kms_active(void) { return FALSE; }
 BOOL radeon_kms_hpd_check(struct RadeonState *rs) { (void)rs; return FALSE; }
+void radeon_kms_cancel_switch(struct RadeonState *rs) { (void)rs; }
 uint32 radeon_kms_max_clock(void) { return 0; }
 int radeon_kms_dig_encoder(void) { return -1; }
 
 #else /* RADEON_HAVE_ATOM */
 
 #include "radeon/radeon_kpi.h"
+#include "radeon/radeon_dce5_audio.h"
+#include "radeon/radeon_dce5_route.h"
 #include "radeon.h"             /* shim: struct radeon_device */
 #include "atom.h"
 
@@ -198,6 +208,12 @@ struct kms_connector {
     int    enc[KMS_CON_ENC];
     int    n_enc;
     BOOL   router;              /* DDC/clock-data router: not supported    */
+    /* RadeonInfo snapshot, populated by the read-only connector scan. */
+    BOOL   detected, edid_valid, digital, is_hdmi;
+    uint8  edid_blocks;
+    uint16 manufacturer, product;
+    uint32 max_clock;
+    char   monitor[32];
 };
 
 struct kms_pll {                /* Linux struct radeon_pll (used fields)   */
@@ -209,7 +225,7 @@ struct kms_pll {                /* Linux struct radeon_pll (used fields)   */
     uint32 flags;
 };
 
-static struct {
+struct kms_state {
     struct RadeonState  *rs;
     struct atom_context *ctx;
     BOOL                 ok;
@@ -250,13 +266,24 @@ static struct {
 
     struct radeon_mode   modes[RADEON_KMS_MAX_MODES];
     int                  n_modes;
-} K;
+};
+static struct kms_state K;
+static struct kms_state kms_previous;
+static BOOL kms_switch_pending;
 
 /* Runs a command table.  Linux ignores the result; here a table that is
  * present but fails (atom.c: bad opcode, 5 s loop) marks the mode set as
  * failed.  A table the VBIOS does not have is skipped, as in Linux, where
  * atom_execute_table() then returns an error nobody looks at. */
 static BOOL g_atom_failed;
+
+void radeon_kms_forget(void)
+{
+    memset(&K, 0, sizeof(K));
+    memset(&kms_previous, 0, sizeof(kms_previous));
+    kms_switch_pending = FALSE;
+    g_atom_failed = FALSE;
+}
 static void exec_table(int index, void *args, int size)
 {
     uint8 frev, crev;
@@ -1238,17 +1265,21 @@ static BOOL enc_is_dac(const struct kms_encoder *e)
            e->id == ENCODER_OBJECT_ID_INTERNAL_KLDSCP_DAC2;
 }
 
-/* 0.62: HDMI audio is implemented for DCE6 and DCE8 (Linux dce6_*_funcs);
- * DCE4/5 keep the DVI encoder mode as before (no audio there yet). */
+/* DCE5 uses the Linux dce4_*_funcs. DCE6/8 retain their existing path.
+ * DCE4 (Evergreen) remains unchanged; no new DP audio on DCE5. */
+static BOOL audio_dce5(void)
+{
+    return FAM==CHIP_CAYMAN || FAM==CHIP_BARTS || FAM==CHIP_TURKS || FAM==CHIP_CAICOS;
+}
 static BOOL hdmi_audio_dce(void)
 {
-    return IS_DCE6;
+    return !K.rs->shared && (IS_DCE6 || audio_dce5());
 }
 
 /* atombios_get_encoder_mode() with radeon_audio = -1 (auto, the Linux
  * default) and the connector audio property RADEON_AUDIO_AUTO: an HDMI
  * monitor (HDMI VSDB in the EDID, display_info.is_hdmi) gets the HDMI
- * encoder mode -- on DCE6/DCE8 only, see hdmi_audio_dce(). */
+ * encoder mode -- on DCE5/DCE6/DCE8, see hdmi_audio_dce(). */
 static int get_encoder_mode(void)
 {
     BOOL hdmi = K.is_hdmi && hdmi_audio_dce();
@@ -1856,8 +1887,8 @@ finish:
 
 /* ---------------------------------------------------------------------
  * 0.62: HDMI audio, display side -- Linux radeon_audio.c, dce6_afmt.c,
- * evergreen_hdmi.c (dce6_hdmi_funcs), with the EDID helpers of drm_edid.c
- * and the AVI infoframe of video/hdmi.c.  DCE6 and DCE8 only.
+ * evergreen_hdmi.c (dce4_hdmi_funcs on DCE5, dce6_hdmi_funcs otherwise), with the EDID helpers of drm_edid.c
+ * and the AVI infoframe of video/hdmi.c. DCE5 HDMI, DCE6/DCE8 HDMI/DP.
  *
  * What it does, as Linux with radeon.audio = -1 (default):
  *  - at the start (radeon_audio_init): all audio pins off
@@ -1895,6 +1926,7 @@ finish:
 #define DCCG_AUDIO_DTO_SOURCE             0x05ac
 #define DCCG_AUDIO_DTO0_PHASE             0x05b0
 #define DCCG_AUDIO_DTO0_MODULE            0x05b4
+#define DCCG_AUDIO_DTO0_CNTL              0x05bc
 #define HDMI_CONTROL                      0x7030
 #define   HDMI_DEEP_COLOR_ENABLE          (1u << 24)
 #define   HDMI_DEEP_COLOR_DEPTH_MASK      (3u << 28)
@@ -1961,6 +1993,7 @@ static uint32 afmt_offset(int dig)
 /* radeon_audio_init(): number of endpoints */
 static int audio_num_pins(void)
 {
+    if (audio_dce5()) return 1; /* Linux radeon_audio_init: one logical pin */
     if (FAM == CHIP_KABINI || FAM == CHIP_MULLINS) return 3;   /* DCE8.3 */
     if (IS_DCE8)               return 7;                       /* DCE8, DCE8.1 */
     if (FAM == CHIP_OLAND)     return 2;                       /* DCE6.4 */
@@ -1972,11 +2005,20 @@ static const uint32 audio_pin_off[7] = { 0x00, 0x18, 0x30, 0x48, 0x60, 0x78, 0x9
 /* dce6_endpoint_rreg / dce6_endpoint_wreg */
 static uint32 az_rreg(int pin, uint32 reg)
 {
+    if (audio_dce5()) {
+        uint32 off=radeon_dce5_codec_reg(reg);
+        return pin==0 && off ? RREG32(off) : 0;
+    }
     WREG32(AZ_F0_CODEC_ENDPOINT_INDEX + audio_pin_off[pin], reg);
     return RREG32(AZ_F0_CODEC_ENDPOINT_DATA + audio_pin_off[pin]);
 }
 static void az_wreg(int pin, uint32 reg, uint32 v)
 {
+    if (audio_dce5()) {
+        uint32 off=radeon_dce5_codec_reg(reg);
+        if (pin==0 && off) WREG32(off,v);
+        return;
+    }
     if (IS_DCE8)
         WREG32(AZ_F0_CODEC_ENDPOINT_INDEX + audio_pin_off[pin], reg);
     else
@@ -1990,7 +2032,13 @@ static void audio_enable(int pin, BOOL on)
 {
     if (pin < 0 || !hdmi_audio_dce())
         return;
-    az_wreg(pin, AZ_HOT_PLUG_CONTROL, on ? AZ_AUDIO_ENABLED : 0);
+    if (audio_dce5()) {
+        /* Linux dce4_audio_enable: preserve jack/unsolicited bits;
+         * radeon_audio_detect supplies enable_mask=0xf. */
+        az_wreg(pin, AZ_HOT_PLUG_CONTROL,
+                radeon_dce5_pin_control(az_rreg(pin, AZ_HOT_PLUG_CONTROL),on));
+    } else
+        az_wreg(pin, AZ_HOT_PLUG_CONTROL, on ? AZ_AUDIO_ENABLED : 0);
 }
 
 /* --- EDID (drm_edid.c) --- */
@@ -2249,6 +2297,7 @@ static void audio_init(void)
  * "none"); one output is driven, so no other encoder holds a pin */
 static int audio_get_pin(void)
 {
+    if (audio_dce5()) return 0; /* r600_audio_get_pin */
     for (int p = 0; p < audio_num_pins(); p++)
         if (((az_rreg(p, AZ_CONFIGURATION_DEFAULT) >> 30) & 3) != 1)
             return p;
@@ -2267,6 +2316,9 @@ static void audio_detect(void)
         return;
     }
     K.has_audio = edid_has_audio();
+    /* DCE5 HDMI only; leave native DP and DVI audio disabled. */
+    if (audio_dce5() && get_encoder_mode()!=ATOM_ENCODER_MODE_HDMI)
+        K.has_audio=FALSE;
     if (K.has_audio) {
         int em = get_encoder_mode();
         if (K.audio_pin < 0)
@@ -2349,7 +2401,7 @@ static void audio_write_pin(BOOL dp)
     }
 
     /* dce6_afmt_write_latency_fields(), progressive mode */
-    t = 0;
+    t = audio_dce5()?0xffffu:0; /* Linux dce4: unsupported latency */
     for (int i = 0; i < n; i++)
         if (db_is_hdmi_vsdb(db[i]) && DB_LEN(db[i]) >= 10 && (db[i][8] & 0x80))
             t = db[i][9] | ((uint32)db[i][10] << 8);
@@ -2387,7 +2439,7 @@ static void audio_set_audio_packet(uint32 o)
 }
 static void audio_select_pin(uint32 o)
 {
-    if (K.audio_pin < 0)                /* !dig->pin */
+    if (audio_dce5() || K.audio_pin < 0) /* DCE4/5 have no DCE6 pin mux */
         return;
     WREG32(AFMT_AUDIO_SRC_CONTROL + o, (uint32)K.audio_pin & 7);
 }
@@ -2400,6 +2452,7 @@ static void audio_hdmi_mode_set(const struct radeon_mode *m)
         return;
     uint32 o = afmt_offset(dig);
     BOOL audio = K.has_audio;           /* connector->display_info.has_audio */
+    uint32 phase=24000;
 
     if (audio) {
         /* dce4_set_mute(true) */
@@ -2407,9 +2460,16 @@ static void audio_hdmi_mode_set(const struct radeon_mode *m)
 
         audio_write_pin(FALSE);
 
-        /* dce6_hdmi_audio_set_dto(): DTO0, 24 MHz / pixel clock */
+        /* dce4_hdmi_audio_set_dto selects a wallclock ratio on DCE5;
+         * DCE6/8 retain 24 MHz phase. */
+        if (audio_dce5()) {
+            uint32 ratio;
+            phase=radeon_dce5_dto_phase(m->clock,&ratio);
+            WREG32(DCCG_AUDIO_DTO0_CNTL,
+                   radeon_dce5_dto_control(RREG32(DCCG_AUDIO_DTO0_CNTL),ratio));
+        }
         WREG32(DCCG_AUDIO_DTO_SOURCE, (uint32)K.crtc_id & 7);
-        WREG32(DCCG_AUDIO_DTO0_PHASE, 24000);
+        WREG32(DCCG_AUDIO_DTO0_PHASE, phase);
         WREG32(DCCG_AUDIO_DTO0_MODULE, m->clock);
 
         /* dce4_set_vbi_packet() */
@@ -2434,9 +2494,22 @@ static void audio_hdmi_mode_set(const struct radeon_mode *m)
 
         audio_set_audio_packet(o);
         audio_select_pin(o);
+        if (audio_dce5()) {
+            BOOL clocks_ok=RREG32(DCCG_AUDIO_DTO0_PHASE)==phase &&
+                RREG32(DCCG_AUDIO_DTO0_MODULE)==m->clock &&
+                (RREG32(DCCG_AUDIO_DTO_SOURCE)&0x17u)==((uint32)K.crtc_id&7u);
+            BOOL acr_ok=(RREG32(HDMI_ACR_32_0+o)>>12)==(uint32)a.cts32 &&
+                (RREG32(HDMI_ACR_44_0+o)>>12)==(uint32)a.cts44 &&
+                (RREG32(HDMI_ACR_48_0+o)>>12)==(uint32)a.cts48 &&
+                (RREG32(HDMI_ACR_32_1+o)&0xfffffu)==(uint32)a.n32 &&
+                (RREG32(HDMI_ACR_44_1+o)&0xfffffu)==(uint32)a.n44 &&
+                (RREG32(HDMI_ACR_48_1+o)&0xfffffu)==(uint32)a.n48;
+            DRAD("kms: DCE5 DTO readback %s, ACR N/CTS readback %s (registers only)",
+                 clocks_ok?"PASS":"FAIL",acr_ok?"PASS":"FAIL");
+        }
 
-        DRAD("kms: HDMI audio: DIG%d, AZ pin %d, audio clock 24000/%lu, ACR N/CTS 32k %d/%d, "
-             "44.1k %d/%d, 48k %d/%d", dig, K.audio_pin, (unsigned long)m->clock,
+        DRAD("kms: HDMI audio: DIG%d, AZ pin %d, audio clock %lu/%lu, ACR N/CTS 32k %d/%d, "
+             "44.1k %d/%d, 48k %d/%d", dig, K.audio_pin, (unsigned long)phase, (unsigned long)m->clock,
              a.n32, a.cts32, a.n44, a.cts44, a.n48, a.cts48);
     }
 
@@ -2522,6 +2595,12 @@ static void audio_hdmi_enable(BOOL on)
                    HDMI_AUDIO_INFO_SEND | HDMI_AUDIO_INFO_CONT);
             WREG32(AFMT_AUDIO_PACKET_CONTROL + o,
                    RREG32(AFMT_AUDIO_PACKET_CONTROL + o) | AFMT_AUDIO_SAMPLE_SEND);
+            if (audio_dce5()) {
+                uint32 af=RREG32(AFMT_AUDIO_PACKET_CONTROL+o),inf=RREG32(HDMI_INFOFRAME_CONTROL0+o);
+                DRAD("kms: DCE5 HDMI packet enable DIG%d: AFMT %08lx infoframes %08lx (%s; stream not tested)",
+                     dig,(unsigned long)af,(unsigned long)inf,
+                     (af&AFMT_AUDIO_SAMPLE_SEND) && (inf&0x33u)==0x33u?"readback PASS":"readback FAIL");
+            }
         } else {
             WREG32(HDMI_INFOFRAME_CONTROL0 + o, HDMI_AVI_INFO_SEND | HDMI_AVI_INFO_CONT);
             WREG32(AFMT_AUDIO_PACKET_CONTROL + o,
@@ -2542,7 +2621,7 @@ static void audio_dpms(BOOL on)
     int em = get_encoder_mode();
     if (em == ATOM_ENCODER_MODE_HDMI)
         audio_hdmi_enable(on);
-    else if (ENCODER_MODE_IS_DP(em))
+    else if (!audio_dce5() && ENCODER_MODE_IS_DP(em))
         audio_dp_enable(on);
 }
 
@@ -3108,6 +3187,9 @@ static int encoder_for(const struct kms_connector *c, BOOL digital)
     return -1;
 }
 
+static void set_max_clock(void);
+static void build_modes(void);
+
 static BOOL probe_connector(int ci)
 {
     struct kms_connector *c = &K.con[ci];
@@ -3163,6 +3245,100 @@ static BOOL probe_connector(int ci)
     return TRUE;
 }
 
+static void kms_copy_text(char *dst, unsigned dst_size, const char *src)
+{
+    unsigned i = 0;
+    if (!dst || !dst_size) return;
+    if (src) for (; i + 1 < dst_size && src[i]; i++) dst[i] = src[i];
+    dst[i] = 0;
+}
+
+static char kms_hex_digit(unsigned v)
+{
+    return (char)(v < 10 ? '0' + v : 'A' + v - 10);
+}
+
+static void edid_monitor_name(const uint8 *edid, char *out, unsigned out_size)
+{
+    unsigned i, j;
+    if (!out || !out_size) return;
+    out[0] = 0;
+    if (!edid) return;
+    for (i = 0; i < 4; i++) {
+        const uint8 *d = edid + 54 + i * 18;
+        if (d[0] || d[1] || d[2] || d[3] != 0xfc) continue;
+        for (j = 0; j + 1 < out_size && j < 13; j++) {
+            uint8 c = d[5 + j];
+            if (c == 0x0a || c == 0x0d || c == 0) break;
+            out[j] = (c >= 0x20 && c <= 0x7e) ? (char)c : ' ';
+        }
+        while (j && (out[j - 1] == ' ' || out[j - 1] == '\t')) j--;
+        out[j] = 0;
+        if (j) return;
+    }
+    /* No monitor-name descriptor: retain a useful, explicitly identified
+     * EDID manufacturer/product fallback rather than inventing a model. */
+    {
+        uint16 m = (uint16)((edid[8] << 8) | edid[9]);
+        uint16 p = (uint16)(edid[10] | (edid[11] << 8));
+        char id[4];
+        unsigned k;
+        id[0] = (char)(((m >> 10) & 31) ? (((m >> 10) & 31) + 'A' - 1) : '?');
+        id[1] = (char)(((m >> 5) & 31) ? (((m >> 5) & 31) + 'A' - 1) : '?');
+        id[2] = (char)((m & 31) ? ((m & 31) + 'A' - 1) : '?');
+        id[3] = 0;
+        if (out_size < 14) return;
+        kms_copy_text(out, out_size, "EDID ");
+        for (k = 0; k < 3 && 5 + k + 1 < out_size; k++) out[5 + k] = id[k];
+        out[8] = '-';
+        out[9] = kms_hex_digit((p >> 12) & 15);
+        out[10] = kms_hex_digit((p >> 8) & 15);
+        out[11] = kms_hex_digit((p >> 4) & 15);
+        out[12] = kms_hex_digit(p & 15);
+        out[13] = 0;
+    }
+}
+
+/* Probe every VBIOS connector while preserving the active KMS transaction.
+ * DDC/AUX may toggle only the monitor-detection pins; no encoder or CRTC is
+ * programmed and the active scanout route is left unchanged. */
+BOOL radeon_kms_refresh_connectors(struct RadeonState *rs)
+{
+    static struct kms_state saved;
+    static struct kms_connector updated[KMS_MAX_CON];
+    int i, n;
+    if (!K.ok || rs != K.rs) return FALSE;
+    saved = K;
+    n = saved.n_con;
+    if (n > KMS_MAX_CON) n = KMS_MAX_CON;
+    for (i = 0; i < n; i++) {
+        struct kms_connector c = saved.con[i];
+        BOOL sensed = c.hpd != HPD_NONE && hpd_sense(c.hpd);
+        BOOL have;
+        K = saved;
+        have = probe_connector(i);
+        c.detected = have || sensed;
+        c.edid_valid = have;
+        c.digital = have ? K.digital : FALSE;
+        c.is_hdmi = have ? K.is_hdmi : FALSE;
+        c.edid_blocks = have ? (uint8)K.edid_blocks : 0;
+        c.manufacturer = have ? (uint16)((K.edid[8] << 8) | K.edid[9]) : 0;
+        c.product = have ? (uint16)(K.edid[10] | (K.edid[11] << 8)) : 0;
+        c.max_clock = 0;
+        c.monitor[0] = 0;
+        if (have) {
+            set_max_clock();
+            build_modes();
+            c.max_clock = K.max_clock;
+            edid_monitor_name(K.edid, c.monitor, sizeof(c.monitor));
+        }
+        updated[i] = c;
+    }
+    K = saved;
+    for (i = 0; i < n; i++) K.con[i] = updated[i];
+    return TRUE;
+}
+
 /* maximum clock for the output in use (radeon_dvi_mode_valid,
  * radeon_dp_mode_valid_helper, VGA: max_pixel_clock) -- 0.61: own
  * function, also used when the runtime check changes the output */
@@ -3194,6 +3370,7 @@ static void set_max_clock(void)
  * --------------------------------------------------------------------- */
 BOOL radeon_kms_init(struct RadeonState *rs, int crtc)
 {
+    kms_switch_pending=FALSE;
     memset(&K, 0, sizeof(K));
     K.rs = rs;
     K.ctx = rs->atom;
@@ -3261,6 +3438,7 @@ BOOL radeon_kms_init(struct RadeonState *rs, int crtc)
              (m->flags & RADEON_MODE_PREFERRED) ? ", preferred" : "");
     }
     K.ok = K.n_modes > 0;
+    if (K.ok) radeon_kms_refresh_connectors(rs);
     return K.ok;
 }
 
@@ -3272,6 +3450,45 @@ const struct radeon_mode *radeon_kms_get_mode(int i)
 {
     if (!K.ok || i < 0 || i >= K.n_modes) return NULL;
     return &K.modes[i];
+}
+
+const struct radeon_mode *radeon_kms_find_mode(uint32 width, uint32 height)
+{
+    if (!K.ok) return NULL;
+    for (int i = 0; i < K.n_modes; i++)
+        if (K.modes[i].hdisplay == width && K.modes[i].vdisplay == height)
+            return &K.modes[i];
+    return NULL;
+}
+
+int radeon_kms_connector_count(void)
+{
+    return K.ok ? K.n_con : 0;
+}
+
+BOOL radeon_kms_get_connector_info(int i, struct radeon_connector_info *out)
+{
+    const struct kms_connector *c;
+    if (!K.ok || !out || i < 0 || i >= K.n_con || i >= KMS_MAX_CON)
+        return FALSE;
+    c = &K.con[i];
+    memset(out, 0, sizeof(*out));
+    out->conn_id = c->conn_id;
+    out->manufacturer = c->manufacturer;
+    out->product = c->product;
+    out->max_clock_khz = c->max_clock;
+    out->type = (uint8)c->type;
+    out->hpd = c->hpd;
+    out->connected = c->detected;
+    out->edid_valid = c->edid_valid;
+    out->active = (i == K.ci);
+    out->digital = c->digital;
+    out->is_hdmi = c->is_hdmi;
+    out->edid_blocks = c->edid_blocks;
+    kms_copy_text(out->connector, sizeof(out->connector),
+                  c->type <= KC_TV ? kc_name[c->type] : "Unknown");
+    kms_copy_text(out->monitor, sizeof(out->monitor), c->monitor);
+    return TRUE;
 }
 
 int radeon_kms_get_edid(const uint8 **edid)
@@ -3292,9 +3509,52 @@ BOOL radeon_kms_mode_valid(const struct radeon_mode *m)
     return mode_valid(m);
 }
 
+/* The driver supports one output. A posted card may have additional CRTCs
+ * scanning old VRAM (observed CRTC1 while HDMI uses CRTC0). Retire them only
+ * after successful commit of the selected output. Do not reprogram shared
+ * PLLs, transmitter clocks or a PHY that may be used by the new connector.
+ * For an unambiguously independent stale TMDS backend, clear its enable bit
+ * (NI_DIG_BE_EN_CNTL_ENABLE), keeping clocks and source selection intact.
+ * The remaining CRTCs are blanked/stopped by their own ATOM command tables.
+ * This is display quiescence, not a claim of verified PHY power gating. */
+static void cayman_single_output(void)
+{
+    if (FAM != CHIP_CAYMAN || K.rs->shared || K.crtc_id < 0 || K.crtc_id >= 6) return;
+    int active=K.crtc_id, dig=cur_enc()->dig_encoder;
+    uint32 ctl=RREG32(RAD_REG_EG_CRTC_CONTROL+radeon_eg_crtc_offset(active));
+    uint32 fe[6],be[6],en[6];
+    if(ctl==0xffffffffu || !(ctl&RAD_EG_CRTC_MASTER_EN)) return;
+    for(unsigned i=0;i<6;i++) {
+        uint32 o=radeon_dce5_dig_offset(i);
+        fe[i]=RREG32(0x7000+o); be[i]=RREG32(0x7140+o); en[i]=RREG32(0x7144+o);
+    }
+    if(enc_is_dig(cur_enc()) && dig>=0 && dig<6) {
+        for(unsigned i=0;i<6;i++) if(radeon_dce5_stale_tmds(fe,be,en,dig,active,i)) {
+            uint32 o=radeon_dce5_dig_offset(i), v=RREG32(0x7144+o);
+            if(v!=en[i] || RREG32(0x7140+o)!=be[i]) continue;
+            WREG32(0x7144+o,v&~1u);
+            uint32 rb=RREG32(0x7144+o);
+            DRAD("kms: Cayman unused TMDS DIG%u backend disable %s (PHY clocks preserved)",i,
+                 rb!=0xffffffffu&&!(rb&1u)?"PASS":"FAIL");
+        }
+    }
+    for(int i=0;i<radeon_num_crtc(FAM)&&i<6;i++) {
+        uint32 o=radeon_eg_crtc_offset(i), v=RREG32(RAD_REG_EG_CRTC_CONTROL+o);
+        if(i==active || v==0xffffffffu || !(v&RAD_EG_CRTC_MASTER_EN)) continue;
+        K.crtc_id=i; g_atom_failed=FALSE;
+        lock_crtc(ATOM_ENABLE);
+        crtc_dpms(FALSE);
+        lock_crtc(ATOM_DISABLE);
+        uint32 rb=RREG32(RAD_REG_EG_CRTC_CONTROL+o);
+        DRAD("kms: Cayman inactive CRTC%d off %s (control %08lx)",i,
+             !g_atom_failed&&rb!=0xffffffffu&&!(rb&RAD_EG_CRTC_MASTER_EN)?"PASS":"FAIL",(unsigned long)rb);
+        K.crtc_id=active; g_atom_failed=FALSE; /* selected commit already succeeded */
+    }
+}
+
 /* The DRM helper sequence: encoder prepare, crtc prepare, crtc mode_set,
  * encoder mode_set, crtc commit, encoder commit. */
-BOOL radeon_kms_set_mode(struct RadeonState *rs, const struct radeon_mode *m)
+static BOOL kms_set_mode_impl(struct RadeonState *rs, const struct radeon_mode *m)
 {
     if (!K.ok || rs != K.rs || !m)
         return FALSE;
@@ -3372,7 +3632,7 @@ BOOL radeon_kms_set_mode(struct RadeonState *rs, const struct radeon_mode *m)
         int em = get_encoder_mode();
         if (em == ATOM_ENCODER_MODE_HDMI)
             audio_hdmi_mode_set(m);
-        else if (ENCODER_MODE_IS_DP(em))
+        else if (!audio_dce5() && ENCODER_MODE_IS_DP(em))
             audio_dp_mode_set(m);
     }
 
@@ -3388,10 +3648,86 @@ BOOL radeon_kms_set_mode(struct RadeonState *rs, const struct radeon_mode *m)
         DRAD("kms: an ATOM table failed during the mode set");
         return FALSE;
     }
+    cayman_single_output();
     DRAD("kms: %ux%u set", m->hdisplay, m->vdisplay);
     return TRUE;
 }
 
+
+/* Restore connector and encoder metadata before the caller reapplies its
+ * previous timing. A physically disconnected monitor cannot be restored. */
+void radeon_kms_cancel_switch(struct RadeonState *rs)
+{
+    if (!kms_switch_pending || rs != K.rs) return;
+    if(K.hw_inited && (!enc_is_dig(cur_enc()) || cur_enc()->dig_encoder >= 0))
+        encoder_dpms(FALSE);
+    audio_enable(K.audio_pin,FALSE);
+    K=kms_previous;
+    kms_switch_pending=FALSE;
+    DRAD("kms: connector switch cancelled; old connector metadata restored");
+}
+
+/* Manual RadeonInfo selection.  It follows the same safe encoder hand-off
+ * as HPD auto-switching, but does not touch the CRTC until the caller has
+ * verified that the current Workbench resolution exists on the new sink. */
+BOOL radeon_kms_select_connector(struct RadeonState *rs, int ci)
+{
+    static struct kms_state old, neu;
+    if (!K.ok || rs != K.rs || ci < 0 || ci >= K.n_con || ci >= KMS_MAX_CON)
+        return FALSE;
+    if (ci == K.ci) return TRUE;
+    if (!K.con[ci].detected || !K.con[ci].edid_valid || K.con[ci].router)
+        return FALSE;
+
+    old = K;
+    K = old;
+    if (!probe_connector(ci)) {
+        K = old;
+        DRAD("kms: manual connector %d probe failed", ci);
+        return FALSE;
+    }
+    set_max_clock();
+    build_modes();
+    if (!K.n_modes) {
+        K = old;
+        DRAD("kms: manual connector %d has no usable modes", ci);
+        return FALSE;
+    }
+    neu = K;
+
+    /* Disable only the old encoder; preserve shared clocks and the CRTC
+     * until the new mode has passed validation and is committed. */
+    K = old;
+    g_atom_failed = FALSE;
+    if (K.hw_inited) encoder_dpms(FALSE);
+    cur_enc()->dig_encoder = -1;
+    audio_enable(K.audio_pin, FALSE);
+    neu.enc[old.ei] = K.enc[old.ei];
+    K = neu;
+    K.audio_pin = -1;
+
+    kms_previous = old;
+    kms_switch_pending = TRUE;
+    if (K.hw_inited && enc_is_dig(cur_enc())) {
+        cur_enc()->dig_encoder = 0;
+        dig_transmitter_setup(ATOM_TRANSMITTER_ACTION_INIT, 0, 0);
+        cur_enc()->dig_encoder = -1;
+    }
+    audio_detect();
+    DRAD("kms: manual connector selection: %s (%d), %d mode(s)",
+         kc_name[cur_con()->type], ci, K.n_modes);
+    return TRUE;
+}
+
+BOOL radeon_kms_set_mode(struct RadeonState *rs, const struct radeon_mode *m)
+{
+    BOOL ok=kms_set_mode_impl(rs,m);
+    if (rs == K.rs && kms_switch_pending) {
+        if(ok) kms_switch_pending=FALSE;
+        else radeon_kms_cancel_switch(rs);
+    }
+    return ok;
+}
 
 /* 0.61: DPMS (Picasso96 SetDPMSLevel) as the DRM helper does it for the
  * legacy radeon driver: lower power = encoders first, then the CRTC
@@ -3486,6 +3822,8 @@ BOOL radeon_kms_hpd_check(struct RadeonState *rs)
         return FALSE;
     }
 
+    kms_previous = old;
+    kms_switch_pending = TRUE;
     /* the old output off with its own state (encoder disable), then the new one */
     {
         static __typeof__(K) neu;       /* static: K is several KB, the caller's stack may be small */
@@ -3517,6 +3855,7 @@ BOOL radeon_kms_hpd_check(struct RadeonState *rs)
     edid_audio_log();
     audio_detect();                     /* 0.62: radeon_audio_detect() */
     logged_ci = -1;
+    radeon_kms_refresh_connectors(rs);
     return TRUE;
 }
 

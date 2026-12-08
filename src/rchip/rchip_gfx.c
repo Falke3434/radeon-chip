@@ -14,6 +14,7 @@
 
 #include "rchip/rchip.h"
 #include "radeon/radeon_dpm.h"
+#include "radeon/radeon_cayman_raster.h"
 
 /* 0.60e: Linux starts the RLC between si_gpu_init and the CP (si_startup ->
  * si_irq_init -> si_rlc_resume), with its clear-state block in VRAM */
@@ -31,6 +32,48 @@ void rchip_gfx_init(struct RChip *rc)
     struct RadeonState *rs = &rc->rs;
 
     rc->gfx = FALSE;
+    if (rs->chip == CHIP_CAYMAN) {
+        if (rc->res_off) rc->gfx = radeon_cayman_cp_init(rs, (volatile uint32 *)(rc->vram_cpu + rc->res_off + RCHIP_RES_GFX_RING), rc->res_gpu + RCHIP_RES_GFX_RING, RCHIP_GFX_RING_BYTES, rc->res_gpu + RCHIP_RES_TEST + 0xfe0);
+        if (rc->gfx) {
+            volatile uint8 *res = (volatile uint8 *)(rc->vram_cpu + rc->res_off);
+            uint32 modes = radeon_cayman_composite_test(rs,
+                (volatile uint32 *)(res + RCHIP_RES_GFX_SHADER),
+                rc->res_gpu + RCHIP_RES_GFX_SHADER,
+                (volatile uint32 *)(res + RCHIP_RES_SCRATCH),
+                rc->res_gpu + RCHIP_RES_SCRATCH);
+            if (radeon_cayman_render_ok(rs)) {
+                uint32 baseline=radeon_cayman_raster_test(rs,(volatile uint32 *)(res+RCHIP_RES_SCRATCH),
+                                                rc->res_gpu+RCHIP_RES_SCRATCH);
+                BOOL baseline_idle=radeon_cayman_cp_idle(rs);
+                if(baseline_idle) radeon_cayman_raster_fast_test(rs,(volatile uint32 *)(res+RCHIP_RES_SCRATCH),
+                                                rc->res_gpu+RCHIP_RES_SCRATCH);
+                if (!radeon_cayman_cp_idle(rs)) {
+                    BOOL new_test_failed=radeon_cayman_optional95_failed();
+                    /* Optional new raster tests must not permanently replace
+                     * the earlier, verified compositor. DMA/GART are not yet
+                     * started. Use the existing guarded CP init once and
+                     * reverify the baseline, without repeating raster tests. */
+                    DCHIP("cayman: optional raster test stalled; attempting baseline CP/render recovery (fast path disabled)");
+                    rc->gfx=radeon_cayman_cp_init(rs,(volatile uint32 *)(res+RCHIP_RES_GFX_RING),
+                        rc->res_gpu+RCHIP_RES_GFX_RING,RCHIP_GFX_RING_BYTES,rc->res_gpu+RCHIP_RES_TEST+0xfe0);
+                    modes=rc->gfx?radeon_cayman_composite_test(rs,
+                        (volatile uint32 *)(res+RCHIP_RES_GFX_SHADER),rc->res_gpu+RCHIP_RES_GFX_SHADER,
+                        (volatile uint32 *)(res+RCHIP_RES_SCRATCH),rc->res_gpu+RCHIP_RES_SCRATCH):0;
+                    if(baseline_idle && baseline && radeon_cayman_render_ok(rs))
+                        (void)radeon_cayman_raster_test(rs,(volatile uint32 *)(res+RCHIP_RES_SCRATCH),
+                                                      rc->res_gpu+RCHIP_RES_SCRATCH);
+                    if(new_test_failed && radeon_cayman_cp_idle(rs)) {
+                        DCHIP("cayman: failed optional test blacklisted; reverify surviving optional paths");
+                        radeon_cayman_raster_fast_test(rs,(volatile uint32 *)(res+RCHIP_RES_SCRATCH),
+                                                      rc->res_gpu+RCHIP_RES_SCRATCH);
+                    }
+                }
+            }
+            DCHIP("cayman: VLIW4 verified composite mode mask 0x%lx", (unsigned long)modes);
+            if (rad_rreg32(rs, 0x86d8) & 0x14000000u) rc->gfx = FALSE;
+        }
+        return;
+    }
     if (rs->chip < CHIP_TAHITI || rs->chip > CHIP_HAINAN) {
         DCHIP("gfx: graphics engine start is implemented for Southern Islands only");
         return;
@@ -68,8 +111,15 @@ void rchip_gfx_2d_init(struct RChip *rc)
 {
     rc->gfx2d = FALSE;
     rc->cp_copy = TRUE;                 /* the diag tests switch it off on a failure */
-    if (!rc->gfx)
+    if (!rc->gfx || rc->rs.chip == CHIP_CAYMAN) {
+        rc->cp_copy = FALSE;
+        if(rc->rs.chip==CHIP_CAYMAN && rc->gfx) {
+            uint32 modes=radeon_cayman_raster_modes(&rc->rs);
+            DCHIP("gfx: native Cayman 2D raster mask %05lx (%s); DMA preferred for large fills/copies",
+                (unsigned long)modes,modes==NI_RASTER_ALL?"all tests passed":"partial or unavailable");
+        }
         return;
+    }
     UBYTE *res = rc->vram_cpu + rc->res_off;
     rc->gfx2d = radeon_si_gfx_2d_init(&rc->rs,
         (volatile uint8 *)(res + RCHIP_RES_GFX_SHADER), rc->res_gpu + RCHIP_RES_GFX_SHADER,
@@ -90,7 +140,7 @@ void rchip_gfx_2d_init(struct RChip *rc)
         radeon_si_gfx_set_async(&rc->rs, TRUE);
         rc->staging_pos = 0;
         rchip_gart_init(rc);
-        rchip_rm_init(rc);
+
     }
 }
 
@@ -121,7 +171,7 @@ void rchip_gfx_reset_locked(struct RChip *rc)
     uint32 mask, left, crtc_ctl = 0, blank_ctl = 0;
     BOOL ok;
 
-    if (!rc->gfx || !radeon_si_gfx_hung(rs))
+    if (rs->chip == CHIP_CAYMAN || !rc->gfx || !radeon_si_gfx_hung(rs))
         return;
     if (rc->gfx_resets >= RST_MAX) {
         if (rc->gfx_resets == RST_MAX) {

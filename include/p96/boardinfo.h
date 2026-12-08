@@ -815,7 +815,14 @@ struct BoardInfo {
 #define BIB_GRANTDIRECTACCESS   26
 #define BIB_PALETTESWITCH       27
 #define BIB_DACSWITCH           28
-#define BIB_NOMASKEDBLITS       29
+/* Bit 29: set by the system (neither RadeonHD.chip 3.7 nor RadeonRX.chip
+ * sets it) when the BoardInfo carries the AOS4 extension area.  Both test
+ * it, together with the size value at BOARDINFO_OFF_EDID_GATE, before
+ * they use the EDID monitor list (+1714) or the ARGB pointer image
+ * (+1638): RadeonHD.chip 3.7 at 0x100416c and 0x1004b18, RadeonRX.chip
+ * at 0x10046ec.  Earlier versions of this header called it
+ * BIB_NOMASKEDBLITS, a guess that no code used. */
+#define BIB_EXTENDEDBOARDINFO   29
 #define BIB_OVERCLOCK           31
 
 #define BIF_HARDWARESPRITE      (1 << BIB_HARDWARESPRITE)
@@ -834,6 +841,7 @@ struct BoardInfo {
 #define BIF_GRANTDIRECTACCESS   (1 << BIB_GRANTDIRECTACCESS)
 #define BIF_CACHEMODECHANGE     (1 << BIB_CACHEMODECHANGE)
 #define BIF_IGNOREMASK          BIF_NOMASKBLITS
+#define BIF_EXTENDEDBOARDINFO   (1UL << BIB_EXTENDEDBOARDINFO)
 
 /* -----------------------------------------------------------------------
  * DPMS level constants (for SetDPMSLevel)
@@ -891,6 +899,28 @@ struct BoardInfo {
 #define BOARDINFO_OFF_EDID_GATE      1634
 #define BOARDINFO_OFF_EDID_MODELIST  1714
 #define BOARDINFO_EDID_GATE_MIN      1777  /* gate must exceed this */
+
+/* Truecolour (AISS) pointer image, as RadeonHD.chip 3.7 (SetSpriteImage
+ * at 0x1004b18) and RadeonRX.chip (0x10046ec) read it: with
+ * BIF_EXTENDEDBOARDINFO set and the size value at BOARDINFO_OFF_EDID_GATE
+ * above 1641, bi+1638 points to the image or is NULL (then only the
+ * classic 2-bit MouseImage exists).  Image layout:
+ *   +0  UWORD width, +2 UWORD height (both drivers use the low byte)
+ *   +4  not read by either driver
+ *   +8  width x height ULONG pixels 0xAARRGGBB (big-endian), rows of
+ *       width x 4 bytes, straight (not premultiplied) alpha -- RadeonHD
+ *       sets CUR_CONTROL mode 3 (CURSOR_24_8_UNPREMULT).
+ * MouseX/MouseY stay the top-left corner (hot spot already applied). */
+#define BOARDINFO_OFF_SPRITE_ARGB       1638
+#define BOARDINFO_SPRITE_ARGB_GATE_MIN  1641  /* gate must exceed this */
+
+static inline const uint32 *boardinfo_sprite_argb(struct BoardInfo *bi)
+{
+    if (!(bi->Flags & BIF_EXTENDEDBOARDINFO) ||
+        *(uint32 *)((UBYTE *)bi + BOARDINFO_OFF_EDID_GATE) <= BOARDINFO_SPRITE_ARGB_GATE_MIN)
+        return NULL;
+    return *(const uint32 **)((UBYTE *)bi + BOARDINFO_OFF_SPRITE_ARGB);
+}
 
 /* Canonical Picasso96 P96CardDevelop layout offsets in the BoardInfo
  * extension area, verified against AOS4 RadeonRX.chip disassembly.

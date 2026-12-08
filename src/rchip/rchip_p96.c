@@ -115,6 +115,7 @@ static ULONG rchip_GetPixelClock(struct BoardInfo *bi, struct ModeInfo *mi,
  * ----------------------------------------------------------------------- */
 static void rchip_SetGC(struct BoardInfo *bi, struct ModeInfo *mi, BOOL border)
 {
+    if (g_rchip && g_rchip->resetting) return;
     (void)border;
     struct RChip *rc = g_rchip;
     if (!mi || !rc) return;
@@ -128,13 +129,21 @@ static void rchip_SetGC(struct BoardInfo *bi, struct ModeInfo *mi, BOOL border)
     bi->Depth     = mi->Depth;
     bi->RGBFormat = fmt;
 
+    uint32 bpp=rchip_format_bpp(fmt);
+    if(rc->rs.chip==CHIP_CAYMAN && !rchip_accel_sync_checked(rc)) return;
     if (rc->mode == mi && rc->width == mi->Width && rc->height == mi->Height &&
-        rc->format == fmt)
+        (rc->rs.chip==CHIP_CAYMAN?rc->mode_bpp==bpp:rc->format==fmt)) {
+        if (rc->rs.chip == CHIP_CAYMAN && rc->kms) {
+            rchip_mode_switch(rc, mi);
+            rchip_scanout_apply(rc);
+        }
         return;
+    }
     rc->mode   = mi;
     rc->width  = mi->Width;
     rc->height = mi->Height;
-    rc->format = fmt;
+    rc->mode_bpp=bpp;
+    if(rc->rs.chip!=CHIP_CAYMAN || !rc->scan_mem) rc->format = fmt;
     DCHIP("SetGC: %ux%u depth %u, pixel clock %lu Hz",
           (unsigned)mi->Width, (unsigned)mi->Height, (unsigned)mi->Depth,
           (unsigned long)mi->PixelClock);
@@ -145,6 +154,7 @@ static void rchip_SetGC(struct BoardInfo *bi, struct ModeInfo *mi, BOOL border)
 static void rchip_SetPanning(struct BoardInfo *bi, APTR mem, UWORD width,
                              WORD xOff, WORD yOff, RGBFTYPE format)
 {
+    if (g_rchip && g_rchip->resetting) return;
     struct RChip *rc = g_rchip;
     if (bi) {
         bi->XOffset = xOff;
@@ -166,6 +176,7 @@ static void rchip_SetPanning(struct BoardInfo *bi, APTR mem, UWORD width,
 
 static BOOL rchip_SetDisplay(struct BoardInfo *bi, BOOL enabled)
 {
+    if (g_rchip && g_rchip->resetting) return TRUE;
     (void)bi;
     if (g_rchip) {
         g_rchip->display_on = enabled ? TRUE : FALSE;
@@ -187,6 +198,7 @@ static BOOL rchip_SetSwitch(struct BoardInfo *bi, BOOL enabled)
  * 32 bpp keep the linear ramp rchip_scanout_apply loaded). */
 static void rchip_SetColorArray(struct BoardInfo *bi, UWORD start, UWORD count)
 {
+    if (g_rchip && g_rchip->resetting) return;
     struct RChip *rc = g_rchip;
     (void)bi;
     if (rc && rc->format == RGBFB_CLUT)
@@ -200,6 +212,7 @@ static void rchip_SetDAC(struct BoardInfo *bi, RGBFTYPE format)
 
 static void rchip_SetDPMSLevel(struct BoardInfo *bi, ULONG level)
 {
+    if (g_rchip && g_rchip->resetting) return;
     (void)bi;
     DCHIP("SetDPMSLevel(%lu)", (unsigned long)level);
     if (g_rchip) {

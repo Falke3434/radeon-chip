@@ -198,7 +198,11 @@ static uint8 *rom_copy_over_bar(struct RadeonState *rs, uint32 rom_size, uint32 
     d->WriteConfigLong(PCI_CFG_ROM, bar_old & PCI_ROM_ADDR_MASK);
     d->WriteConfigWord(PCI_CFG_COMMAND, PCI_CMD_MEMORY);
     d->WriteConfigLong(PCI_CFG_ROM, (bar_old & PCI_ROM_ADDR_MASK) | PCI_ROM_ENABLE);
+    #if defined(RADEON_HOSTCHECK) && !defined(__powerpc__) && !defined(__PPC__)
+    __sync_synchronize(); /* host simulation only */
+#else
     __asm__ volatile("sync" ::: "memory");
+#endif
 
     /* header: 32-bit reads keep the byte order (big-endian load and store) */
     for (uint32 i = 0; i < sizeof(hdr) / 4; i++) {
@@ -225,7 +229,11 @@ static uint8 *rom_copy_over_bar(struct RadeonState *rs, uint32 rom_size, uint32 
     d->WriteConfigLong(PCI_CFG_ROM, rom_old & ~PCI_ROM_ENABLE);
     d->WriteConfigLong(bar_off, bar_old);
     d->WriteConfigWord(PCI_CFG_COMMAND, cmd_old);
+    #if defined(RADEON_HOSTCHECK) && !defined(__powerpc__) && !defined(__PPC__)
+    __sync_synchronize(); /* host simulation only */
+#else
     __asm__ volatile("sync" ::: "memory");
+#endif
     IExec->Permit();
 
     if (!buf)

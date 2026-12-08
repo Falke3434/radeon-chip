@@ -1,6 +1,6 @@
 import re,sys,os
 SRC=os.environ.get('LINUX_RADEON','/tmp/lx2')
-FILES=['r600_dpm.c','rv770_dpm.c','btc_dpm.c','ni_dpm.c','radeon_atombios.c','radeon_pm.c','si.c','si_smc.c','ni.c','r600.c','radeon_uvd.c','evergreen.c','radeon_display.c','radeon_asic.c','radeon_device.c','r100.c','radeon_ucode.c','vce_v1_0.c','r300.c']
+FILES=['rv770_smc.c','cypress_dpm.c','rv740_dpm.c','r600_dpm.c','rv770_dpm.c','btc_dpm.c','ni_dpm.c','radeon_atombios.c','radeon_pm.c','si.c','si_smc.c','ni.c','r600.c','radeon_uvd.c','evergreen.c','radeon_display.c','radeon_asic.c','radeon_device.c','r100.c','radeon_ucode.c','vce_v1_0.c','r300.c']
 def funcs(path):
     s=open(path).read()
     out={}

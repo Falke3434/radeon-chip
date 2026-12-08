@@ -29,6 +29,14 @@
  * graphics.library keeps its own timing).
  */
 #include "rchip/rchip.h"
+#include "radeon/radeon_dpm.h"
+
+#ifndef CAYMAN_IRQ_MODE
+#define CAYMAN_IRQ_MODE 0
+#endif
+#if CAYMAN_IRQ_MODE < 0 || CAYMAN_IRQ_MODE > 2
+#error Invalid CAYMAN_IRQ_MODE
+#endif
 
 #define IH_RB_CNTL              0x3e00
 #define   IH_RB_ENABLE          (1u << 0)
@@ -83,13 +91,71 @@ static inline uint32 le32(uint32 v)
 /* Linux si_disable_interrupts() */
 static void ih_disable(struct RadeonState *rs)
 {
-    rad_wreg32(rs, IH_RB_CNTL, rad_rreg32(rs, IH_RB_CNTL) & ~IH_RB_ENABLE);
-    rad_wreg32(rs, IH_CNTL, rad_rreg32(rs, IH_CNTL) & ~ENABLE_INTR);
+    uint32 rb=rad_rreg32(rs,IH_RB_CNTL), ic=rad_rreg32(rs,IH_CNTL);
+    if (rb==0xffffffffu || ic==0xffffffffu) return;
+    rad_wreg32(rs, IH_RB_CNTL, rb & ~IH_RB_ENABLE);
+    rad_wreg32(rs, IH_CNTL, ic & ~ENABLE_INTR);
     rad_wreg32(rs, IH_RB_RPTR, 0);
     rad_wreg32(rs, IH_RB_WPTR, 0);
 }
 
-/* Linux si_irq_init() without the ring allocation and the RLC */
+/* Linux evergreen_rlc_resume (discrete Cayman) and
+ * evergreen_disable_interrupt_state. Only VBlank is consumed by OS4.
+ * Do not enable SMC thermal interrupts: no OS4 thermal IRQ worker exists. */
+static BOOL cayman_irq_prepare(struct RadeonState *rs)
+{
+    uint32 bytes, saved, rlc;
+    const uint8 *fw = radeon_si_fw_blob("CAYMAN_rlc", &bytes);
+    if (!fw || bytes != 1024u * 4 || !radeon_cayman_cp_idle(rs) ||
+        (rad_rreg32(rs, 0x8010) & 0x80000000u)) return FALSE;
+    rlc=rad_rreg32(rs,0x3f00);
+    if(rlc==0xffffffffu || rad_rreg32(rs,IH_RB_CNTL)==0xffffffffu || rad_rreg32(rs,IH_CNTL)==0xffffffffu) return FALSE;
+    ih_disable(rs);
+    /* Do not reload a running RLC that firmware/DPM already owns. */
+    if (!(rlc & 1u)) {
+        rad_wreg32(rs, 0x3f00, 0);
+        rad_wreg32(rs, 0x3f0c, 0); /* HB_CNTL */
+        for (uint32 r = 0x3f10; r <= 0x3f20; r += 4) rad_wreg32(rs, r, 0);
+        rad_wreg32(rs, 0x3f44, 0); rad_wreg32(rs, 0x3f48, 0);
+        for (uint32 i = 0; i < bytes / 4; i++) {
+            const uint8 *b = fw + 4*i;
+            rad_wreg32(rs, 0x3f2c, i);
+            rad_wreg32(rs, 0x3f30, ((uint32)b[0]<<24)|((uint32)b[1]<<16)|((uint32)b[2]<<8)|b[3]);
+        }
+        rad_wreg32(rs, 0x3f2c, 0);
+        rad_wreg32(rs, 0x3f00, 1);
+    }
+    if (rad_rreg32(rs, 0x3f00) == 0xffffffffu || !(rad_rreg32(rs, 0x3f00)&1u)) return FALSE;
+    saved = rad_rreg32(rs, 0x0e44); /* SRBM_GFX_CNTL, banked CP_INT_CNTL */
+    for (uint32 i=0; i<3; i++) {
+        rad_wreg32(rs, 0x0e44, i);
+        rad_wreg32(rs, 0xc124, i ? 0 : (1u<<19)|(1u<<20));
+    }
+    rad_wreg32(rs, 0x0e44, saved);
+    rad_wreg32(rs, 0xd02c, rad_rreg32(rs, 0xd02c)&~1u);
+    rad_wreg32(rs, 0xd82c, rad_rreg32(rs, 0xd82c)&~1u);
+    rad_wreg32(rs, 0x8060, 0); rad_wreg32(rs, 0x0ea0, 0);
+    /* Linux evergreen_irq_set clears these IH delivery bits when no
+     * thermal IRQ worker is installed. Preserve threshold and protection. */
+    rad_wreg32(rs, 0x0734, rad_rreg32(rs,0x0734)&~((1u<<24)|(1u<<25)));
+    for (int i=0; i<radeon_num_crtc(rs->chip) && i<6; i++) {
+        uint32 o=radeon_eg_crtc_offset(i);
+        rad_wreg32(rs, INT_MASK+o, 0);
+        rad_wreg32(rs, 0x685c+o, 0); /* GRPH_INT_CONTROL */
+        rad_wreg32(rs, VBLANK_STATUS+o, VBLANK_ACK);
+        rad_wreg32(rs, VLINE_STATUS+o, VLINE_ACK);
+    }
+    rad_wreg32(rs, 0x67c8, 0); /* DACB, DCE5 only one DAC */
+    for (uint32 i=0; i<6; i++) {
+        uint32 r=0x6020+12*i;
+        rad_wreg32(rs,r,rad_rreg32(rs,r)&(1u<<8)); /* retain HPD polarity */
+    }
+    (void)rad_rreg32(rs, 0x0e50);
+    DCHIP("irq: Cayman RLC and interrupt sources prepared (readback only)");
+    return TRUE;
+}
+
+/* Linux si_irq_init / r600_irq_init without ring allocation */
 static void ih_setup(struct RChip *rc)
 {
     struct RadeonState *rs = &rc->rs;
@@ -98,9 +164,11 @@ static void ih_setup(struct RChip *rc)
     uint64 dummy = rc->res_gpu + RCHIP_RES_GART_DUMMY;
     uint32 interrupt_cntl, ih_rb_cntl;
 
+    ih_disable(rs);
+    (void)rad_rreg32(rs, IH_CNTL);
     for (uint32 i = 0; i < RCHIP_IH_RING_BYTES / 4; i++)
         ring[i] = 0;
-    ih_disable(rs);
+    __asm__ volatile("sync" ::: "memory");
     /* set dummy read address to dummy page address */
     rad_wreg32(rs, INTERRUPT_CNTL2, (uint32)(dummy >> 8));
     interrupt_cntl = rad_rreg32(rs, INTERRUPT_CNTL);
@@ -126,9 +194,26 @@ static void ih_setup(struct RChip *rc)
      * the rest at the engine start) */
     for (int i = 0; i < radeon_num_crtc(rs->chip) && i < 6; i++)
         rad_wreg32(rs, INT_MASK + radeon_eg_crtc_offset(i), 0);
-    /* si_enable_interrupts() */
-    rad_wreg32(rs, IH_CNTL, rad_rreg32(rs, IH_CNTL) | ENABLE_INTR);
-    rad_wreg32(rs, IH_RB_CNTL, rad_rreg32(rs, IH_RB_CNTL) | IH_RB_ENABLE);
+    /* Keep the established SI start sequence; Cayman is armed only once
+     * its interrupt server is attached and base/size read back. */
+    if(rs->chip!=CHIP_CAYMAN) {
+        rad_wreg32(rs, IH_CNTL, rad_rreg32(rs, IH_CNTL) | ENABLE_INTR);
+        rad_wreg32(rs, IH_RB_CNTL, rad_rreg32(rs, IH_RB_CNTL) | IH_RB_ENABLE);
+    }
+}
+
+static BOOL cayman_ih_enable(struct RChip *rc)
+{
+    struct RadeonState *rs=&rc->rs;
+    uint32 rb=rad_rreg32(rs,IH_RB_CNTL), ih=rad_rreg32(rs,IH_CNTL);
+    uint32 expected=order_base_2(RCHIP_IH_RING_BYTES/4)<<1;
+    if(rb==0xffffffffu || ih==0xffffffffu || (rb&0x3eu)!=expected ||
+       rad_rreg32(rs,IH_RB_BASE)!=(uint32)((rc->res_gpu+RCHIP_RES_IH_RING)>>8)) return FALSE;
+    rad_wreg32(rs,0x5480,1); (void)rad_rreg32(rs,0x5480); /* HDP coherency */
+    rad_wreg32(rs,IH_CNTL,ih|ENABLE_INTR);
+    rad_wreg32(rs,IH_RB_CNTL,rb|IH_RB_ENABLE);
+    rb=rad_rreg32(rs,IH_RB_CNTL); ih=rad_rreg32(rs,IH_CNTL);
+    return rb!=0xffffffffu && ih!=0xffffffffu && (rb&IH_RB_ENABLE) && (ih&ENABLE_INTR);
 }
 
 /* VBlank source of our CRTC on / off (si_irq_set ->
@@ -138,10 +223,19 @@ static void vbl_source(struct RChip *rc, BOOL on)
     struct RadeonState *rs = &rc->rs;
     uint32 o = radeon_eg_crtc_offset(rc->crtc);
     uint32 v = rad_rreg32(rs, INT_MASK + o);
+    if (!on) rc->irq_vbl_on = FALSE; /* stop software delivery before masking */
+    if (v == 0xffffffffu) { rc->irq_vbl_on = FALSE; return; }
+    if (on && rs->chip == CHIP_CAYMAN) {
+        rad_wreg32(rs, VBLANK_STATUS + o, VBLANK_ACK);
+        rad_wreg32(rs, VLINE_STATUS + o, VLINE_ACK);
+    }
     v = on ? (v | VBLANK_INT_MASK) : (v & ~VBLANK_INT_MASK);
     rad_wreg32(rs, INT_MASK + o, v);
     (void)rad_rreg32(rs, 0x0e50);                   /* posting read (SRBM_STATUS) */
-    rc->irq_vbl_on = on;
+    if (rs->chip == CHIP_CAYMAN) {
+        uint32 rb=rad_rreg32(rs, INT_MASK + o);
+        rc->irq_vbl_on = on && rb != 0xffffffffu && (rb & VBLANK_INT_MASK);
+    } else rc->irq_vbl_on = on;
 }
 
 /* The interrupt server (bi->HardInterrupt.is_Code).  Linux si_irq_process
@@ -156,7 +250,7 @@ static ULONG irq_server(struct ExceptionContext *ctx, struct ExecBase *SysBase, 
     int n, i;
     (void)ctx; (void)SysBase; (void)data;
 
-    if (!rc || !rc->irq_server)
+    if (!rc || !rc->irq_server || (rc->rs.chip == CHIP_CAYMAN && data != rc))
         return 0;
     rs = &rc->rs;
     rc->irq_calls++;
@@ -164,7 +258,10 @@ static ULONG irq_server(struct ExceptionContext *ctx, struct ExecBase *SysBase, 
     wptr = rad_rreg32(rs, IH_RB_WPTR);
     if (wptr == 0xFFFFFFFFu)
         return 0;                                   /* card gone / not answering */
+    /* Four dwords per entry; never follow a malformed hardware pointer. */
+    if (wptr & 0x0eu) { rc->irq_badptr++; return 0; }
     if (wptr & RB_OVERFLOW) {
+        rc->irq_overflows++;
         wptr &= ~RB_OVERFLOW;
         rc->irq_rptr = (wptr + 16) & (RCHIP_IH_RING_BYTES - 1);
         rad_wreg32(rs, IH_RB_CNTL, rad_rreg32(rs, IH_RB_CNTL) | IH_WPTR_OVERFLOW_CLEAR);
@@ -188,11 +285,13 @@ static ULONG irq_server(struct ExceptionContext *ctx, struct ExecBase *SysBase, 
     }
 
     /* the ring is in VRAM: HDP read cache invalidate before reading it */
-    rad_wreg32(rs, HDP_DEBUG0, 1);
-    (void)rad_rreg32(rs, HDP_DEBUG0);
+    uint32 hdp=rs->chip==CHIP_CAYMAN?0x5480:HDP_DEBUG0;
+    rad_wreg32(rs, hdp, 1);
+    (void)rad_rreg32(rs, hdp);
+    __asm__ volatile("sync" ::: "memory");
     {
         volatile uint32 *ring = ih_ring(rc);
-        while (rptr != wptr) {
+        for (uint32 left=RCHIP_IH_RING_BYTES/16; rptr != wptr && left; --left) {
             uint32 r = rptr / 4;
             uint32 src_id   = le32(ring[r]) & 0xff;
             uint32 src_data = le32(ring[r + 1]) & 0xfffffff;
@@ -207,8 +306,13 @@ static ULONG irq_server(struct ExceptionContext *ctx, struct ExecBase *SysBase, 
 
     if (vbl) {
         rc->irq_vblanks++;
-        if (rc->irq && rc->bi && rc->bi->SoftInterrupt.is_Code)
+        if (rc->irq && rc->irq_vbl_on && rc->bi && rc->bi->SoftInterrupt.is_Code &&
+            (rs->chip != CHIP_CAYMAN || (CAYMAN_IRQ_MODE == 2 &&
+             (rc->bi->Flags & BIF_VBLANKINTERRUPT) &&
+             !((ULONG)rc->bi->SoftInterrupt.is_Code & 3u)))) {
+            rc->irq_causes++;
             rc->IExec->Cause(&rc->bi->SoftInterrupt);
+        }
     }
     return 1;
 }
@@ -220,9 +324,14 @@ void rchip_irq_init(struct RChip *rc, struct BoardInfo *bi)
     uint8 line;
 
     rc->irq = FALSE;
-    if (rs->chip < CHIP_TAHITI || rs->chip > CHIP_HAINAN || rs->shared || !rs->pci ||
+    bi->Flags &= ~BIF_VBLANKINTERRUPT;
+    if (rs->chip == CHIP_CAYMAN && CAYMAN_IRQ_MODE == 0) {
+        DCHIP("irq: Cayman safety polling (" RCHIP_VERSION "); hardware IRQ diagnostic available as CAYMAN_IRQ_MODE=1");
+        return;
+    }
+    if ((rs->chip != CHIP_CAYMAN && (rs->chip < CHIP_TAHITI || rs->chip > CHIP_HAINAN)) || rs->shared || !rs->pci ||
         rc->crtc < 0 || !rc->res_off || rs->mmio_size < 0x20000 || !radeon_jiffies()) {
-        DCHIP("irq: no VBlank interrupt (needs Southern Islands, a running CRTC and the reserved block)");
+        DCHIP("irq: no VBlank interrupt (needs Cayman/Southern Islands, a running CRTC and the reserved block)");
         return;
     }
     line = rs->pci->ReadConfigByte(0x3C);
@@ -232,22 +341,39 @@ void rchip_irq_init(struct RChip *rc, struct BoardInfo *bi)
         return;
     }
     rc->irq_num = rs->pci->MapInterrupt();
+    if (rs->chip == CHIP_CAYMAN && !cayman_irq_prepare(rs)) {
+        DCHIP("irq: Cayman RLC/CP preparation refused -- polling fallback");
+        return;
+    }
     ih_setup(rc);
 
-    bi->HardInterrupt.is_Node.ln_Type = NT_INTERRUPT;
-    bi->HardInterrupt.is_Node.ln_Pri  = 0;
-    bi->HardInterrupt.is_Node.ln_Name = (STRPTR)"radeon.chip VBlank";
-    bi->HardInterrupt.is_Data = bi;
-    bi->HardInterrupt.is_Code = (VOID (*)())irq_server;
-    rc->irq_calls = rc->irq_vblanks = 0;
+    /* PCIGraphics.card can also register BoardInfo.HardInterrupt. Reusing
+     * its list node can corrupt the kernel interrupt list. NI owns a separate
+     * resident node; leave the BoardInfo no-op handler intact. SI unchanged. */
+    rc->irq_node = rs->chip == CHIP_CAYMAN ? &rc->irq_private : &bi->HardInterrupt;
+    rc->irq_node->is_Node.ln_Type = NT_INTERRUPT;
+    rc->irq_node->is_Node.ln_Pri  = 0;
+    rc->irq_node->is_Node.ln_Name = (STRPTR)RCHIP_LIB_NAME " VBlank";
+    rc->irq_node->is_Data = rs->chip == CHIP_CAYMAN ? (APTR)rc : (APTR)bi;
+    rc->irq_node->is_Code = (VOID (*)())irq_server;
+    rc->irq_calls = rc->irq_vblanks = rc->irq_causes = rc->irq_overflows = rc->irq_badptr = 0;
     rc->irq_server = TRUE;
-    if (!IExec->AddIntServer(rc->irq_num, &bi->HardInterrupt)) {
+    if (!IExec->AddIntServer(rc->irq_num, rc->irq_node)) {
         rc->irq_server = FALSE;
         ih_disable(rs);
+        rc->irq_node->is_Code = NULL;
         DCHIP("irq: AddIntServer(%lu) failed -- no VBlank interrupt", (unsigned long)rc->irq_num);
         return;
     }
 
+    if(rs->chip==CHIP_CAYMAN && !cayman_ih_enable(rc)) {
+        ih_disable(rs);
+        IExec->RemIntServer(rc->irq_num,rc->irq_node);
+        rc->irq_server=FALSE;
+        rc->irq_node->is_Code=NULL;
+        DCHIP("irq: Cayman IH base/size/enable readback failed -- polling fallback");
+        return;
+    }
     /* self-test: does an interrupt arrive at all? */
     vbl_source(rc, TRUE);
     {
@@ -257,14 +383,24 @@ void rchip_irq_init(struct RChip *rc, struct BoardInfo *bi)
     }
     vbl_source(rc, FALSE);
     if (rc->irq_vblanks < 2) {
-        IExec->RemIntServer(rc->irq_num, &bi->HardInterrupt);
+        if(rs->chip==CHIP_CAYMAN) ih_disable(rs);
+        IExec->RemIntServer(rc->irq_num, rc->irq_node);
         rc->irq_server = FALSE;
         ih_disable(rs);
-        bi->HardInterrupt.is_Code = NULL;
+        rc->irq_node->is_Code = NULL;
         DCHIP("irq: interrupt line %u (system %lu): %lu VBlank interrupts in 200 ms, %lu server calls, "
               "IH write pointer 0x%lx -- interrupts do not arrive, no VBlank interrupt",
               (unsigned)line, (unsigned long)rc->irq_num, (unsigned long)rc->irq_vblanks,
               (unsigned long)rc->irq_calls, (unsigned long)rad_rreg32(rs, IH_RB_WPTR));
+        return;
+    }
+    if (rs->chip == CHIP_CAYMAN && CAYMAN_IRQ_MODE == 1) {
+        ih_disable(rs);
+        IExec->RemIntServer(rc->irq_num, rc->irq_node);
+        rc->irq_server = FALSE;
+        rc->irq_node->is_Code = NULL;
+        DCHIP("irq: Cayman isolated IH self-test PASS (%lu VBlank, %lu calls); no Cause, polling retained",
+              (unsigned long)rc->irq_vblanks, (unsigned long)rc->irq_calls);
         return;
     }
     rc->irq = TRUE;
@@ -274,13 +410,35 @@ void rchip_irq_init(struct RChip *rc, struct BoardInfo *bi)
           rc->crtc, (unsigned)line, (unsigned long)rc->irq_num, (unsigned long)rc->irq_vblanks);
 }
 
+/* Reset callback: mask hardware sources only. Exec tears down its old
+ * interrupt lists itself; do not remove/free a node from reset context. */
+void rchip_irq_reset_quiesce(struct RChip *rc)
+{
+    if (!rc || rc->rs.shared || !rc->irq_server) return;
+    if (rc->crtc >= 0) vbl_source(rc, FALSE);
+    rc->irq = FALSE;
+    ih_disable(&rc->rs);
+}
+
 BOOL rchip_irq_set(struct RChip *rc, BOOL enable)
 {
     if (!rc->irq)
         return FALSE;
     if (enable != rc->irq_vbl_on)
         vbl_source(rc, enable);
-    return TRUE;
+    return rc->rs.chip != CHIP_CAYMAN || rc->irq_vbl_on == enable;
+}
+
+static void cayman_irq_detach(struct RChip *rc)
+{
+    vbl_source(rc,FALSE);
+    rc->irq=FALSE;
+    if(rc->bi) rc->bi->Flags&=~BIF_VBLANKINTERRUPT;
+    ih_disable(&rc->rs);
+    if(rc->irq_server) {
+        rc->irq_server=FALSE;
+        rc->IExec->RemIntServer(rc->irq_num,rc->irq_node);
+    }
 }
 
 /* after a GPU reset that included the interrupt handler (SOFT_RESET_IH) */
@@ -290,7 +448,22 @@ void rchip_irq_resume(struct RChip *rc)
     if (!rc->irq_server)
         return;
     on = rc->irq_vbl_on;
+    if (rc->rs.chip == CHIP_CAYMAN) {
+        rc->irq_vbl_on = FALSE;
+        rc->irq = FALSE;
+    }
+    if (rc->rs.chip == CHIP_CAYMAN && !cayman_irq_prepare(&rc->rs)) {
+        cayman_irq_detach(rc);
+        DCHIP("irq: Cayman restart refused; polling fallback");
+        return;
+    }
     ih_setup(rc);
+    if(rc->rs.chip==CHIP_CAYMAN && !cayman_ih_enable(rc)) {
+        cayman_irq_detach(rc);
+        DCHIP("irq: Cayman restart IH readback failed; polling fallback");
+        return;
+    }
+    if (rc->rs.chip == CHIP_CAYMAN) rc->irq = TRUE;
     if (on)
         vbl_source(rc, TRUE);
     DCHIP("gfx reset: interrupt ring set up again");

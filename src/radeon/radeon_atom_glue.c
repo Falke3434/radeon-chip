@@ -38,11 +38,16 @@ BOOL radeon_atom_setup(struct RadeonState *rs)
 BOOL radeon_atom_asic_init(struct RadeonState *rs)
 { (void)rs; DRAD("atom.c not in this build (make ATOM=1)"); return FALSE; }
 void radeon_atom_teardown(struct RadeonState *rs) { (void)rs; }
+void radeon_atom_forget(void) {}
 BOOL radeon_atom_ref_clock(struct RadeonState *rs, uint32 *khz)
 { (void)rs; (void)khz; return FALSE; }
 BOOL radeon_atom_raise_clocks(struct RadeonState *rs)
 { (void)rs; DRAD("clock: this build has no ATOM (make ATOM=1): engine clock stays at the boot value"); return FALSE; }
 BOOL radeon_atom_sclk_fallback(struct RadeonState *rs) { (void)rs; return FALSE; }
+BOOL radeon_atom_cayman_restore_sclk(struct RadeonState *rs) { (void)rs; return FALSE; }
+BOOL radeon_atom_cayman_internal_thermal(struct RadeonState *rs) { (void)rs; return FALSE; }
+BOOL radeon_atom_cayman_dpm_preflight(struct RadeonState *rs) { (void)rs; return FALSE; }
+BOOL radeon_atom_cayman_boot_clocks_match(struct RadeonState *rs, uint32 s, uint32 m, uint32 ref) { (void)rs; (void)s; (void)m; (void)ref; return FALSE; }
 
 #else /* RADEON_HAVE_ATOM */
 
@@ -58,6 +63,13 @@ void radeon_time_close(void);
 static struct radeon_device g_rdev;
 static struct drm_device    g_atom_dev;
 static struct card_info    *g_atom_card;
+
+void radeon_atom_forget(void)
+{
+    g_atom_card = NULL;
+    memset(&g_rdev, 0, sizeof(g_rdev));
+    memset(&g_atom_dev, 0, sizeof(g_atom_dev));
+}
 
 static struct RadeonState *rs_of(struct card_info *info)
 { return ((struct radeon_device *)info->dev->dev_private)->rs; }
@@ -331,6 +343,100 @@ static uint16 vddc_mv(uint16 v)
     return (v >= 0xff00) ? 0 : v;
 }
 
+/* NI uses fixed-size PPLIB v1 state records, unlike SI's counted arrays. */
+static uint16 cayman_max_vddc(struct RadeonState *rs)
+{
+    uint32_t args[16] = {0}; /* exact atom_execute_table parameter type */
+    uint8 *a=(uint8 *)args, f,c; uint16 v;
+    int idx=GetIndexIntoMasterTable(COMMAND, SetVoltage);
+    if (!atom_parse_cmd_header(rs->atom,idx,&f,&c)) return 0;
+    if(c==2) a[0]=SET_VOLTAGE_GET_MAX_VOLTAGE;
+    else if(c==3) a[1]=ATOM_GET_VOLTAGE_LEVEL;
+    else return 0;
+    if(atom_execute_table(rs->atom,idx,args,sizeof(args))) return 0;
+    v=a[2]|((uint16)a[3]<<8);
+    return v>=800 && v<=1300 ? v : 0;
+}
+
+/* Read the thermal controller type without executing an ATOM command.
+ * pptable.h and radeon_atombios.c: internal NI/EG sensor or combo controller.
+ * Do not change the external fan controller or assume a GPIO sensor. */
+BOOL radeon_atom_cayman_internal_thermal(struct RadeonState *rs)
+{
+    uint16 size, offset;
+    uint8 frev, crev, type;
+    const ATOM_PPLIB_POWERPLAYTABLE *pt;
+    if (!rs || !rs->atom || rs->chip != CHIP_CAYMAN ||
+        !atom_parse_data_header(rs->atom, GetIndexIntoMasterTable(DATA, PowerPlayInfo),
+                                &size, &frev, &crev, &offset) ||
+        size < sizeof(*pt) || (uint32)offset + size > rs->rom_size)
+        return FALSE;
+    pt = (const ATOM_PPLIB_POWERPLAYTABLE *)(rs->atom->bios + offset);
+    type = pt->sThermalController.ucType;
+    DRAD("cayman: PowerPlay thermal controller type %u", (unsigned)type);
+    return type == ATOM_PP_THERMALCONTROLLER_NISLANDS ||
+           type == ATOM_PP_THERMALCONTROLLER_EVERGREEN ||
+           type == ATOM_PP_THERMALCONTROLLER_ADT7473_WITH_INTERNAL ||
+           type == ATOM_PP_THERMALCONTROLLER_EMC2103_WITH_INTERNAL;
+}
+
+/* Read-only NI PPLIB v1 structural preflight. The upstream NI parser
+ * indexes fixed-size entries without checking the BIOS table boundaries.
+ * This validates the state/clock records only, not the SMC voltage/MC
+ * timing tables or the safety of starting the SMC. */
+BOOL radeon_atom_cayman_dpm_preflight(struct RadeonState *rs)
+{
+    uint16 size, offset;
+    uint8 frev, crev;
+    uint32 so, co, no, ns, ss, cs, nz, i, j;
+    BOOL boot = FALSE, performance = FALSE;
+    const uint8 *base;
+    const ATOM_PPLIB_POWERPLAYTABLE *pt;
+    if (!rs || !rs->atom || rs->chip != CHIP_CAYMAN ||
+        !atom_parse_data_header(rs->atom, GetIndexIntoMasterTable(DATA, PowerPlayInfo),
+                                &size, &frev, &crev, &offset) ||
+        (frev != 4 && frev != 5) || size < sizeof(*pt) || (uint32)offset + size > rs->rom_size)
+        return FALSE;
+    base = (const uint8 *)rs->atom->bios + offset;
+    pt = (const ATOM_PPLIB_POWERPLAYTABLE *)base;
+    so = le16_to_cpu(pt->usStateArrayOffset);
+    co = le16_to_cpu(pt->usClockInfoArrayOffset);
+    no = le16_to_cpu(pt->usNonClockInfoArrayOffset);
+    ns = pt->ucNumStates; ss = pt->ucStateEntrySize;
+    cs = pt->ucClockInfoSize; nz = pt->ucNonClockSize;
+    if (!ns || ns > 32 || ss < 2 || ss > 17 ||
+        cs < sizeof(ATOM_PPLIB_EVERGREEN_CLOCK_INFO) ||
+        (nz != ATOM_PPLIB_NONCLOCKINFO_VER1 && nz < ATOM_PPLIB_NONCLOCKINFO_VER2) ||
+        so < sizeof(*pt) || co < sizeof(*pt) || no < sizeof(*pt) ||
+        so + ns*ss > size || co >= size || no >= size)
+        return FALSE;
+    for (i = 0; i < ns; i++) {
+        const uint8 *sp = base + so + i*ss;
+        uint32 nc = no + (uint32)sp[0]*nz;
+        uint16 cls;
+        if (nc+nz > size || (nc < so+ns*ss && so < nc+nz)) return FALSE;
+        cls = base[nc] | ((uint16)base[nc+1]<<8);
+        if (cls & ATOM_PPLIB_CLASSIFICATION_BOOT) boot = TRUE;
+        if ((cls & ATOM_PPLIB_CLASSIFICATION_UI_MASK) ==
+            ATOM_PPLIB_CLASSIFICATION_UI_PERFORMANCE) performance = TRUE;
+        for (j = 1; j < ss; j++) {
+            uint32 at = co + (uint32)sp[j]*cs, e, m;
+            uint16 v, vi;
+            const ATOM_PPLIB_EVERGREEN_CLOCK_INFO *c;
+            if (at+cs > size || (at < so+ns*ss && so < at+cs) ||
+                (at < nc+nz && nc < at+cs)) return FALSE;
+            c = (const ATOM_PPLIB_EVERGREEN_CLOCK_INFO *)(base+at);
+            e = le16_to_cpu(c->usEngineClockLow)|((uint32)c->ucEngineClockHigh<<16);
+            m = le16_to_cpu(c->usMemoryClockLow)|((uint32)c->ucMemoryClockHigh<<16);
+            v = le16_to_cpu(c->usVDDC); vi = le16_to_cpu(c->usVDDCI);
+            if (!e || e > 150000 || !m || m > 200000 ||
+                (v != 0xff01 && (v < 500 || v > 1500)) || vi > 1500)
+                return FALSE;
+        }
+    }
+    return boot && performance;
+}
+
 /* VBIOS PowerPlay table (ATOM_PPLIB_POWERPLAYTABLE, Southern Islands
  * clock infos; Linux si_dpm.c si_parse_power_table()): the performance
  * level = the DPM level with the highest engine clock of all states --
@@ -353,12 +459,41 @@ static BOOL pp_best_level(struct RadeonState *rs, struct pp_level *best, uint32 
     if (!atom_parse_data_header(rs->atom, index, &size, &frev, &crev, &data_offset)) return FALSE;
     base = (u8 *)rs->atom->bios + data_offset;
     pt = (ATOM_PPLIB_POWERPLAYTABLE *)base;
+    if (size < sizeof(*pt)) return FALSE;
     st_off = le16_to_cpu(pt->usStateArrayOffset);
     ci_off = le16_to_cpu(pt->usClockInfoArrayOffset);
     if (size < sizeof(*pt) || st_off + 1 > size || ci_off + 2 > size) return FALSE;
+    if (rs->chip == CHIP_CAYMAN) {
+        uint32 stride=pt->ucStateEntrySize, count=pt->ucNumStates;
+        uint32 no=le16_to_cpu(pt->usNonClockInfoArrayOffset), nz=pt->ucNonClockSize;
+        uint16 maxv=cayman_max_vddc(rs);
+        esz=pt->ucClockInfoSize;
+        DRAD("cayman: PPLIB fixed states %lu stride %lu clock size %lu max VDDC %u",(unsigned long)count,(unsigned long)stride,(unsigned long)esz,(unsigned)maxv);
+        if(!count || stride<2 || stride>17 || esz<sizeof(ATOM_PPLIB_EVERGREEN_CLOCK_INFO) || !nz || st_off+count*stride>size || no>=size) return FALSE;
+        for(i=0;i<count;i++) {
+            sp=base+st_off+i*stride;
+            if(nz<2 || no+((uint32)sp[0]+1)*nz>size) return FALSE;
+            uint32 nc=no+(uint32)sp[0]*nz;
+            uint16 cls=base[nc]|((uint16)base[nc+1]<<8);
+            for(j=1;j<stride;j++) {
+                ATOM_PPLIB_EVERGREEN_CLOCK_INFO *c;
+                uint32 e,m,off=ci_off+(uint32)sp[j]*esz; uint16 raw,v,vi;
+                if(off+esz>size) return FALSE;
+                c=(ATOM_PPLIB_EVERGREEN_CLOCK_INFO *)(base+off);
+                e=le16_to_cpu(c->usEngineClockLow)|((uint32)c->ucEngineClockHigh<<16);
+                m=le16_to_cpu(c->usMemoryClockLow)|((uint32)c->ucMemoryClockHigh<<16);
+                raw=le16_to_cpu(c->usVDDC); v=raw==0xff01 && maxv ? maxv : vddc_mv(raw); vi=le16_to_cpu(c->usVDDCI);
+                DRAD("cayman: PP state %lu level %lu SCLK %lu MCLK %lu VDDC %u (raw %04x) VDDCI %u",(unsigned long)i,(unsigned long)(j-1),(unsigned long)e,(unsigned long)m,(unsigned)v,(unsigned)raw,(unsigned)vi);
+                if(!(cls & (ATOM_PPLIB_CLASSIFICATION_BOOT|ATOM_PPLIB_CLASSIFICATION_ACPI|ATOM_PPLIB_CLASSIFICATION_THERMAL|ATOM_PPLIB_CLASSIFICATION_OVERDRIVETEMPLATE|ATOM_PPLIB_CLASSIFICATION_LIMITEDPOWERSOURCE)) && e>best_sclk && e<=150000 && m && m<=200000 && v>=800 && v<=1300) {
+                    best_sclk=e; best->sclk=e; best->mclk=m; best->vddc=v; best->vddc_raw=raw; best->vddci=vi;
+                }
+            }
+        }
+        *nstates=count; return best_sclk!=0;
+    }
     ns  = base[st_off];
     esz = base[ci_off + 1];                       /* ClockInfoArray.ucEntrySize */
-    if (esz < sizeof(ATOM_PPLIB_SI_CLOCK_INFO) || ns == 0 || ns > 16) return FALSE;
+    if (esz < (rs->chip == CHIP_CAYMAN ? sizeof(ATOM_PPLIB_EVERGREEN_CLOCK_INFO) : sizeof(ATOM_PPLIB_SI_CLOCK_INFO)) || ns == 0 || ns > 16) return FALSE;
     sp  = base + st_off + 1;
     cip = base + ci_off + 2;
     for (i = 0; i < ns; i++) {
@@ -386,7 +521,7 @@ static BOOL pp_best_level(struct RadeonState *rs, struct pp_level *best, uint32 
                 DRAD("clock: PowerPlay state %lu level %lu: e %lu MHz, m %lu MHz, vddc %lu mV, vddci %lu mV",
                      (unsigned long)i, (unsigned long)j, (unsigned long)(sclk / 100),
                      (unsigned long)(mclk / 100), (unsigned long)raw, (unsigned long)vddci);
-            if (sclk > best_sclk && sclk <= 150000) {
+            if (sclk > best_sclk && sclk <= 150000 && (rs->chip != CHIP_CAYMAN || (vddc_mv(raw) >= 800 && vddc_mv(raw) <= 1300))) {
                 best_sclk = sclk;
                 best->sclk  = sclk;
                 best->mclk  = mclk;
@@ -509,6 +644,99 @@ static BOOL mclk_try(struct RadeonState *rs, uint32 ref, uint32 khz)
     return bad == 0;
 }
 
+/* NI uses ATOM GetMemoryClock, not the SI MPLL register layout. */
+static uint32 cayman_mclk_read(struct RadeonState *rs)
+{
+    uint32_t args[16] = {0};
+    uint8 frev, crev;
+    int index = GetIndexIntoMasterTable(COMMAND, GetMemoryClock);
+    uint32 v;
+    if (!atom_parse_cmd_header(rs->atom, index, &frev, &crev) ||
+        atom_execute_table(rs->atom, index, args, sizeof(args))) return 0;
+    v = le32_to_cpu(args[0]);
+    return v && v <= 200000 ? v * 10 : 0;
+}
+
+static BOOL cayman_memory_idle(struct RadeonState *rs)
+{
+    int i;
+    uint32 sup = rad_rreg32(rs, 0x28c8);
+    if (rs->shared || sup == 0xffffffffu || !(sup & 1) ||
+        (rad_rreg32(rs, 0x8010) & 0x80000000u) ||
+        ((rad_rreg32(rs, 0xd000) | rad_rreg32(rs, 0xd800)) & 1) ||
+        (rad_rreg32(rs, 0x86d8) & 0x14000000u) != 0x14000000u ||
+        (rad_rreg32(rs, 0x63c) & 1)) return FALSE;
+    for (i = 0; i < radeon_num_crtc(rs->chip); ++i)
+        if (rad_rreg32(rs, 0x6e70 + radeon_eg_crtc_offset(i)) & 1) return FALSE;
+    return TRUE;
+}
+
+static BOOL cayman_clock_matches(uint32 actual, uint32 target)
+{
+    return actual && target && (actual > target ? actual-target : target-actual) <= target/33;
+}
+
+BOOL radeon_atom_cayman_boot_clocks_match(struct RadeonState *rs, uint32 s, uint32 m, uint32 ref)
+{
+    if (!rs || !rs->atom || rs->chip != CHIP_CAYMAN || rs->shared || !ref ||
+        (rad_rreg32(rs, 0x63c) & 1u) ||
+        (rad_rreg32(rs, 0x8010) & 0x80000000u) ||
+        ((rad_rreg32(rs, 0xd000) | rad_rreg32(rs, 0xd800)) & 1u) ||
+        (rad_rreg32(rs, 0x86d8) & 0x14000000u) != 0x14000000u) return FALSE;
+    for (int i=0;i<radeon_num_crtc(rs->chip);i++)
+        if (rad_rreg32(rs,0x6e70+radeon_eg_crtc_offset(i))&1u) return FALSE;
+    return cayman_clock_matches(sclk_now(rs, ref), s) &&
+           cayman_clock_matches(cayman_mclk_read(rs), m);
+}
+
+static BOOL cayman_memory_raise(struct RadeonState *rs, const struct pp_level *lv,
+                               uint32 boot_mclk, uint32 boot_vddci, uint32 max_mclk, int mc)
+{
+    uint32 before, target = lv->mclk * 10, after, bad;
+    uint8 frev, crev;
+    int index = GetIndexIntoMasterTable(COMMAND, SetVoltage);
+    if (mc < 0 || !cayman_memory_idle(rs)) {
+        DRAD("cayman: MCLK/VDDCI deferred: MC or display/engine not idle"); return FALSE;
+    }
+    before = cayman_mclk_read(rs);
+    rs->clk.mclk = before;
+    if (!before || !cayman_clock_matches(before, boot_mclk) || !target ||
+        target < before || (max_mclk && target > max_mclk) || lv->mclk > 200000 ||
+        !boot_vddci || boot_vddci >= 0xff00 || lv->vddci < boot_vddci || lv->vddci >= 0xff00 ||
+        !atom_parse_cmd_header(rs->atom, index, &frev, &crev) || (crev != 2 && crev != 3)) {
+        DRAD("cayman: MCLK/VDDCI deferred: BIOS boot/target values or voltage table not usable"); return FALSE;
+    }
+    if (vram_test(rs)) { DRAD("cayman: pre-switch VRAM test failed"); return FALSE; }
+    if (!atom_set_voltage(rs, SET_VOLTAGE_TYPE_ASIC_VDDCI, lv->vddci)) return FALSE;
+    rs->clk.vddci = lv->vddci;
+    rs->clk.flags |= RADEON_CLK_VDDCI_SET;
+    radeon_udelay(3000);
+    if (cayman_clock_matches(before, target)) return TRUE;
+    if (atom_set_mclk(rs, target)) {
+        radeon_udelay(3000);
+        after = cayman_mclk_read(rs);
+        if (cayman_memory_idle(rs) && cayman_clock_matches(after, target) && !vram_test(rs)) {
+            rs->clk.mclk = after;
+            rs->clk.flags |= RADEON_CLK_MCLK_RAISED;
+            DRAD("cayman: MCLK %lu -> %lu kHz, VDDCI %u mV, VRAM test passed", (unsigned long)before, (unsigned long)after, (unsigned)lv->vddci);
+            return TRUE;
+        }
+    }
+    /* Restore actual pre-switch clock, never lower voltage before recovery. */
+    DRAD("cayman: MCLK verification failed, restoring previous clock");
+    if (cayman_memory_idle(rs) && atom_set_mclk(rs, before)) {
+        radeon_udelay(3000);
+        after = cayman_mclk_read(rs);
+        bad = cayman_clock_matches(after, before) && cayman_memory_idle(rs) ? vram_test(rs) : 0xffffffffu;
+        rs->clk.mclk = after;
+        if (!bad) { DRAD("cayman: MCLK restored; retaining requested VDDCI"); return FALSE; }
+    }
+    rs->clk.mclk = 0;
+    rs->clk.flags |= RADEON_CLK_MCLK_UNSAFE;
+    DRAD("cayman: MCLK recovery NOT verified; VDDCI retained");
+    return FALSE;
+}
+
 /* Clocks and voltages from the VBIOS, as Linux/Windows take them (0.54).
  *  1. memory controller sequencer microcode (radeon_si_mc_load_microcode),
  *     MC_SEQ_PMG_PG_HWCNTL golden value first -- RadeonHD.chip sets no
@@ -527,10 +755,10 @@ static BOOL mclk_try(struct RadeonState *rs, uint32 ref, uint32 khz)
  * (radeon_atom_sclk_fallback) and tries again.  THIS WRITES TO THE GPU. */
 BOOL radeon_atom_raise_clocks(struct RadeonState *rs)
 {
-    uint16 data_offset;
+    uint16 data_offset, fw_size;
     uint8 frev, crev;
     uint32 ref, start, target, steps[4], n = 0, k, i, nstates, def_sclk, def_mclk, max_sclk, max_mclk;
-    uint32 boot_vddc = 0;
+    uint32 boot_vddc = 0, boot_vddci = 0;
     struct pp_level lv;
     BOOL have_lv, use_pp = FALSE;
     int mc, index = GetIndexIntoMasterTable(DATA, FirmwareInfo);
@@ -539,14 +767,15 @@ BOOL radeon_atom_raise_clocks(struct RadeonState *rs)
     memset(&rs->clk, 0, sizeof(rs->clk));
     DRAD("clock: clocks and voltages from the VBIOS (atom %s, shared %d, chip %d)",
          rs->atom ? "yes" : "NO", (int)rs->shared, (int)rs->chip);
-    if (!rs->atom || rs->shared || rs->chip < CHIP_TAHITI || rs->chip > CHIP_HAINAN) {
-        DRAD("clock: not done (needs ATOM, no shared mode, Southern Islands)");
+    if (!rs->atom || rs->shared || (rs->chip != CHIP_CAYMAN && (rs->chip < CHIP_TAHITI || rs->chip > CHIP_HAINAN))) {
+        DRAD("clock: not done (needs ATOM, exclusive mode, Cayman or Southern Islands)");
         return FALSE;
     }
+    if (rs->chip == CHIP_CAYMAN && ((rad_rreg32(rs, 0x8010) & 0x80000000u) || ((rad_rreg32(rs, 0xd000) | rad_rreg32(rs, 0xd800)) & 1))) return FALSE;
     if (!radeon_atom_ref_clock(rs, &ref)) { DRAD("clock: no reference clock in the BIOS, clock left as it is"); return FALSE; }
     start = sclk_now(rs, ref);
     if (!start) { DRAD("clock: SPLL not readable, clock left as it is"); return FALSE; }
-    if (!atom_parse_data_header(rs->atom, index, NULL, &frev, &crev, &data_offset)) {
+    if (!atom_parse_data_header(rs->atom, index, &fw_size, &frev, &crev, &data_offset)) {
         DRAD("clock: no FirmwareInfo table in the BIOS, clock left as it is");
         return FALSE;
     }
@@ -562,8 +791,11 @@ BOOL radeon_atom_raise_clocks(struct RadeonState *rs)
          * "ASIC max. memory clock".  v2.x has no ASIC maximum: 0. */
         max_sclk = frev == 1 ? le32_to_cpu(fw->ulASICMaxEngineClock) : 0;
         max_mclk = frev == 1 ? le32_to_cpu(fw->ulASICMaxMemoryClock) : 0;
-        if (frev == 2 && crev >= 2)
+        if (frev == 2 && crev >= 2) {
             boot_vddc = le16_to_cpu(((ATOM_FIRMWARE_INFO_V2_2 *)fwb)->usBootUpVDDCVoltage);
+            if (fw_size >= sizeof(ATOM_FIRMWARE_INFO_V2_2))
+                boot_vddci = le16_to_cpu(((ATOM_FIRMWARE_INFO_V2_2 *)fwb)->usBootUpVDDCIVoltage);
+        }
         else if (frev == 2)
             boot_vddc = le16_to_cpu(((ATOM_FIRMWARE_INFO_V2_1 *)fwb)->usBootUpVDDCVoltage);
         else if (frev == 1 && crev >= 4)
@@ -591,7 +823,7 @@ BOOL radeon_atom_raise_clocks(struct RadeonState *rs)
     if (radeon_golden_apply_reg(rs, 0x2ae4))
         DRAD("clock: MC_SEQ_PMG_PG_HWCNTL golden value written (0x%08lx)", (unsigned long)rad_rreg32(rs, 0x2ae4));
 #ifdef RADEON_CHIP
-    mc = radeon_si_mc_load_microcode(rs);
+    mc = rs->chip == CHIP_CAYMAN ? radeon_cayman_mc_load(rs) : radeon_si_mc_load_microcode(rs);
 #else
     mc = -1;                                       /* radeon_probe: microcode only in radeon.chip */
 #endif
@@ -621,20 +853,25 @@ BOOL radeon_atom_raise_clocks(struct RadeonState *rs)
              lv.vddc_raw >= 0xff00 ? " (from the leakage id)" : "", (unsigned)lv.vddci);
         use_pp = lv.vddc >= 800 && lv.vddc <= 1300 && lv.sclk >= 30000;
         if (!use_pp)
-            DRAD("clock: no usable VDDC for that level -- engine clock stays at 850 MHz");
+            DRAD("clock: no usable VDDC for that level");
+    }
+    if (rs->chip == CHIP_CAYMAN && (!use_pp || lv.sclk * 10 < start || (boot_vddc && lv.vddc < boot_vddc))) {
+        DRAD("cayman: no safe BIOS performance voltage/clock; retaining current clocks");
+        return FALSE;
     }
     if (use_pp) {
         if (!atom_set_voltage(rs, SET_VOLTAGE_TYPE_ASIC_VDDC, lv.vddc)) {
-            DRAD("clock: VDDC not set -- engine clock stays at 850 MHz");
+            DRAD("clock: VDDC not set");
             use_pp = FALSE;
         } else {
             rs->clk.vddc = lv.vddc;
             rs->clk.flags |= RADEON_CLK_VDDC_SET;
         }
     }
+    if (rs->chip == CHIP_CAYMAN && !use_pp) return FALSE;
     if (use_pp)
         rs->clk.flags |= RADEON_CLK_PP;
-    if (have_lv && lv.vddci && lv.vddci < 0xff00 &&
+    if (rs->chip != CHIP_CAYMAN && have_lv && lv.vddci && lv.vddci < 0xff00 &&
         atom_set_voltage(rs, SET_VOLTAGE_TYPE_ASIC_VDDCI, lv.vddci)) {
         rs->clk.vddci = lv.vddci;
         rs->clk.flags |= RADEON_CLK_VDDCI_SET;
@@ -670,6 +907,11 @@ BOOL radeon_atom_raise_clocks(struct RadeonState *rs)
     rs->clk_sclk_khz = sclk_now(rs, ref);
     rs->clk.sclk = rs->clk_sclk_khz;
 
+    if (rs->chip == CHIP_CAYMAN) {
+        rs->clk.mclk = 0;
+        cayman_memory_raise(rs, &lv, def_mclk * 10, boot_vddci, max_mclk * 10, mc);
+        return rs->clk.sclk != 0;
+    }
     /* 4. memory clock */
     {
         uint32 boot_khz = def_mclk * 10, bad0 = vram_test(rs);
@@ -704,6 +946,33 @@ BOOL radeon_atom_raise_clocks(struct RadeonState *rs)
              (unsigned long)(sclk_now(rs, ref) / 1000), (unsigned long)(mclk_now(rs, ref) / 1000),
              ok ? "PowerPlay performance level" : "boot clock");
     }
+    return TRUE;
+}
+
+/* Emergency boot-time SCLK reduction only; no runtime ATOM calls from
+ * a new task (the Amiga ATOM shim does not serialize concurrent callers).
+ * Keep the programmed voltages/MCLK, and never raise SCLK here. */
+BOOL radeon_atom_cayman_restore_sclk(struct RadeonState *rs)
+{
+    uint32 ref, now, target;
+    if (!rs || rs->chip != CHIP_CAYMAN || rs->shared || !rs->atom ||
+        !(rs->clk.flags & RADEON_CLK_VALID) ||
+        !radeon_atom_ref_clock(rs, &ref)) return FALSE;
+    target = rs->clk.boot_sclk;
+    now = sclk_now(rs, ref);
+    if (!now || target < 100000 || target > 2000000) return FALSE;
+    if (now <= target + target / 33) return TRUE;
+    if ((rad_rreg32(rs, 0x8010) & 0x80000000u) ||
+        (rad_rreg32(rs, 0x86d8) & 0x14000000u) != 0x14000000u ||
+        ((rad_rreg32(rs, 0xd000) | rad_rreg32(rs, 0xd800)) & 1u) ||
+        (rad_rreg32(rs, 0x63c) & 1u)) return FALSE;
+    for (int i=0; i<radeon_num_crtc(rs->chip); i++)
+        if (rad_rreg32(rs, 0x6e70 + radeon_eg_crtc_offset(i)) & 1u) return FALSE;
+    if (!sclk_step(rs, ref, target)) return FALSE;
+    rs->clk_sclk_khz = rs->clk.sclk = sclk_now(rs, ref);
+    rs->clk.flags &= ~RADEON_CLK_PP;
+    DRAD("cayman: thermal recheck failed; restored boot SCLK %lu kHz, voltage/MCLK unchanged",
+         (unsigned long)rs->clk.sclk);
     return TRUE;
 }
 

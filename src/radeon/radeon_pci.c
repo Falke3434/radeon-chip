@@ -5,6 +5,7 @@
  * Includes the AmigaOne 64-bit-BAR repair.  READ-ONLY toward the GPU.
  */
 #include "radeon/radeon_hw.h"
+#include "radeon/radeon_build_family.h"
 
 /* ------------------------------------------------------------------------
  * Device ID -> chip.  The table itself is generated from Linux
@@ -216,11 +217,14 @@ struct PCIDevice *radeon_pci_find_gpu(struct PCIIFace *IPCI, uint16 want_device)
         struct PCIDevice *d = IPCI->FindDeviceTags(FDT_VendorID, RADEON_PCI_VENDOR_ATI,
                                                    FDT_Index, idx, TAG_DONE);
         if (!d) continue;
-        if ((d->ReadConfigLong(RAD_PCI_REVISION_CLASS) >> 24) != RAD_PCI_CLASS_DISPLAY)
+        if ((d->ReadConfigLong(RAD_PCI_REVISION_CLASS) >> 24) != RAD_PCI_CLASS_DISPLAY) {
+            IPCI->FreeDevice(d);
             continue;
+        }
         uint16 dev = d->ReadConfigWord(RAD_PCI_DEVICE_ID);
         if (want_device ? (dev == want_device) : (radeon_id_lookup(dev) != NULL))
             return d;
+        IPCI->FreeDevice(d);
     }
     return NULL;
 }
@@ -393,6 +397,21 @@ static BOOL radeon_pci_setup(struct RadeonState *rs)
         return FALSE;
     }
 
+#if defined(RADEON_BUILD_NI) || defined(RADEON_BUILD_SI) || defined(RADEON_BUILD_CIK)
+    const struct RadeonIdEntry *id = radeon_id_lookup(rs->device);
+    if (rs->vendor != 0x1002 || !id || radeon_family_of_chip(id->chip) !=
+#if defined(RADEON_BUILD_NI)
+        RADEON_FAMILY_NI
+#elif defined(RADEON_BUILD_SI)
+        RADEON_FAMILY_SI
+#else
+        RADEON_FAMILY_CIK
+#endif
+        ) {
+        DRAD("wrong driver build (%s); stopping before PCI lock or configuration writes", RAD_BUILD_NAME);
+        return FALSE;
+    }
+#endif
     /* Free card: take it exclusively.  Card held by another driver
      * (RadeonHD.chip, RadeonRX.chip): do not lock, switch to shared mode,
      * which is strictly read-only (see radeon_hw.h).  The chip driver sets
@@ -472,4 +491,29 @@ uint32 radeon_mmu_get_attrs(struct ExecIFace *IExec, uint32 addr)
     a = IMMU->GetMemoryAttrs((APTR)addr, 0);
     IExec->DropInterface((struct Interface *)IMMU);
     return a;
+}
+
+/* evergreen_fix_pci_max_read_req_size: PCIe capability, Device Control. */
+int radeon_cayman_mrrs(struct RadeonState *rs)
+{
+    unsigned off, n;
+    if (!rs || rs->chip != CHIP_CAYMAN || rs->shared || !rs->pci || !rs->pci_locked) return -1;
+    if (!(rs->pci->ReadConfigWord(6) & 0x10)) return -1;
+    off = rs->pci->ReadConfigByte(0x34) & 0xfc;
+    for (n=0; n<48 && off>=0x40 && off<=0xfc; n++) {
+        unsigned id=rs->pci->ReadConfigByte(off);
+        if (id==0x10 && off<=0xf4) {
+            uint16 ctl=rs->pci->ReadConfigWord(off+8), next;
+            unsigned code=(ctl>>12)&7;
+            if (ctl==0xffff) return -1;
+            if (code!=0 && code<6) { DRAD("cayman: PCIe MRRS unchanged %u bytes",128u<<code); return 0; }
+            next=(ctl & ~0x7000u)|0x2000u;
+            rs->pci->WriteConfigWord(off+8,next);
+            if (rs->pci->ReadConfigWord(off+8)!=next) return -1;
+            DRAD("cayman: PCIe MRRS corrected to 512 bytes (old encoding %u)",code);
+            return 1;
+        }
+        off=rs->pci->ReadConfigByte(off+1)&0xfc;
+    }
+    return -1;
 }

@@ -236,7 +236,7 @@ static void register_edid(struct RChip *rc, struct BoardInfo *bi)
     DCHIP("EDID: callback registered");
 }
 
-void rchip_modes_init(struct RChip *rc, struct BoardInfo *bi)
+static void rchip_modes_build(struct RChip *rc, struct BoardInfo *bi)
 {
     struct RadeonState *rs = &rc->rs;
     struct RChipTiming t;
@@ -245,6 +245,8 @@ void rchip_modes_init(struct RChip *rc, struct BoardInfo *bi)
     uint32 max_khz = 0;
     const char *src;
 
+    rc->n_modes = 0;
+    rc->hw_w = rc->hw_h = 0;
     if (rchip_scanout_read_timing(rs, rc->crtc, &t)) {
         struct radeon_mode *f = &rc->fw_mode;
         f->hdisplay    = t.width;
@@ -261,7 +263,8 @@ void rchip_modes_init(struct RChip *rc, struct BoardInfo *bi)
         rc->hw_w = t.width;
         rc->hw_h = t.height;
 
-        if (rs->atom && radeon_kms_init(rs, rc->crtc)) {
+        BOOL kms_ok = rs->atom && radeon_kms_init(rs, rc->crtc);
+        if (kms_ok) {
             for (int i = 0; i < radeon_kms_mode_count() && n < RADEON_KMS_MAX_MODES; i++)
                 if (radeon_kms_get_mode(i))
                     list[n++] = radeon_kms_get_mode(i);
@@ -276,6 +279,7 @@ void rchip_modes_init(struct RChip *rc, struct BoardInfo *bi)
             src = "firmware mode only";
         }
     } else {
+        rc->kms = FALSE;
         for (unsigned i = 0; i < sizeof(vesa_modes) / sizeof(vesa_modes[0]); i++)
             list[n++] = &vesa_modes[i];
         src = "VESA list (no CRTC running, no picture)";
@@ -300,3 +304,9 @@ void rchip_modes_init(struct RChip *rc, struct BoardInfo *bi)
         offer_mode(rc, bi, list[i]);
     DCHIP("modes: %d offered -- %s", rc->n_modes, src);
 }
+
+void rchip_modes_init(struct RChip *rc, struct BoardInfo *bi)
+{
+    rchip_modes_build(rc, bi);
+}
+

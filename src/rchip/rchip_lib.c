@@ -2,7 +2,7 @@
 /*
  * rchip_lib.c -- radeon.chip library boilerplate and ROM tags.
  *
- * Contains the "radeon.chip" NT_LIBRARY resident (pri -128), the
+ * Contains the family-specific NT_LIBRARY resident (pri -128), the
  * __library manager interface, the "main" interface with chip_FindCard
  * as slot[4], CLT init tags, and the _start entry point.
  *
@@ -10,13 +10,14 @@
  */
 
 #include "rchip/rchip.h"
+#include "radeon/radeon_module.h"
 
 /* -----------------------------------------------------------------------
  * ROM tag names
  * ----------------------------------------------------------------------- */
 static const char chip_name[]  __attribute__((used)) = RCHIP_LIB_NAME;
 static const char chip_idstr[] __attribute__((used)) =
-    "$VER: radeon.chip " RCHIP_VERSION " (25.11.2026)\r\n";
+    "$VER: " RCHIP_LIB_NAME " " RCHIP_VERSION " (" RADEON_RELEASE_DATE ")\r\n";
 
 /* -----------------------------------------------------------------------
  * Global variable definitions
@@ -47,13 +48,13 @@ static APTR chip_FindCard(struct Interface *Self,
     struct ExecIFace   *IExec = (struct ExecIFace *)sb->MainInterface;
 
     if (IExec) {
-        IExec->DebugPrintF("[radeon.chip] chip_FindCard ENTRY bi=%p cardDesc=%p\n",
+        IExec->DebugPrintF("[" RCHIP_LIB_NAME "] chip_FindCard ENTRY bi=%p cardDesc=%p\n",
                            bi, cardDesc);
     }
 
     if (!bi) {
         if (IExec)
-            IExec->DebugPrintF("[radeon.chip] chip_FindCard: NULL bi\n");
+            IExec->DebugPrintF("[" RCHIP_LIB_NAME "] chip_FindCard: NULL bi\n");
         return NULL;
     }
 
@@ -64,13 +65,23 @@ static APTR chip_FindCard(struct Interface *Self,
         struct PCIDevice *presetDev = boardinfo_get_pcidevice(bi);
         if (!presetDev) {
             if (IExec)
-                IExec->DebugPrintF("[radeon.chip] chip_FindCard: NULL cardDesc "
+                IExec->DebugPrintF("[" RCHIP_LIB_NAME "] chip_FindCard: NULL cardDesc "
                                    "and no pre-set PCI device in BoardInfo\n");
             return NULL;
         }
         if (IExec)
-            IExec->DebugPrintF("[radeon.chip] chip_FindCard: SetMethod path, "
+            IExec->DebugPrintF("[" RCHIP_LIB_NAME "] chip_FindCard: SetMethod path, "
                                "PCI device pre-set = %p\n", presetDev);
+    }
+
+    /* Defence in depth for calls bypassing our family-selecting board hook. */
+    struct PCIDevice *selected = boardinfo_get_pcidevice(bi);
+    const struct RadeonIdEntry *id = selected && selected->ReadConfigWord(RAD_PCI_VENDOR_ID) == RADEON_PCI_VENDOR_ATI
+        ? radeon_id_lookup(selected->ReadConfigWord(RAD_PCI_DEVICE_ID)) : NULL;
+    if (!id || (selected->ReadConfigLong(RAD_PCI_REVISION_CLASS) >> 24) != RAD_PCI_CLASS_DISPLAY ||
+        !radeon_module_claims(radeon_family_of_chip(id->chip), FALSE)) {
+        if (IExec) IExec->DebugPrintF("[" RCHIP_LIB_NAME "] refusing mismatched PCI device before BoardInfo initialization\n");
+        return NULL;
     }
 
     /* Fill bi->HardInterrupt before returning non-NULL (fixed in v53.24).
@@ -85,13 +96,13 @@ static APTR chip_FindCard(struct Interface *Self,
     bi->HardInterrupt.is_Code         = (void (*)())chip_irq_nop;
 
     if (IExec) {
-        IExec->DebugPrintF("[radeon.chip] HardInterrupt filled: Code=%p Data=%p\n",
+        IExec->DebugPrintF("[" RCHIP_LIB_NAME "] HardInterrupt filled: Code=%p Data=%p\n",
                            (APTR)bi->HardInterrupt.is_Code, bi->HardInterrupt.is_Data);
     }
 
     BOOL ok = rchip_InitCard(bi, cardDesc);
     if (IExec)
-        IExec->DebugPrintF("[radeon.chip] rchip_InitCard -> %ld\n", (LONG)ok);
+        IExec->DebugPrintF("[" RCHIP_LIB_NAME "] rchip_InitCard -> %ld\n", (LONG)ok);
 
     return ok ? (APTR)TRUE : NULL;
 }

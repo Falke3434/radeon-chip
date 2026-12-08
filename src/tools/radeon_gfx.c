@@ -43,6 +43,8 @@
 #include <stdio.h>
 #include <string.h>
 #include "radeon/radeon_hw.h"
+#include "rchip/rchip_info.h"
+#include "radeon/radeon_ni_pm4.h"
 
 int radeon_gfx_report(void);
 
@@ -91,6 +93,9 @@ static void board_value(uint32 board, Tag tag, uint32 *out)
     t[1].ti_Data = 0;
     G->GetBoardDataTagList(board, t);
     *out = (t[0].ti_Data != (uint32)&var) ? t[0].ti_Data : var;
+    /* On 54.256 the PCI identifiers can be stored in a BE UWORD. */
+    if ((tag == GBD_PCIVendorID || tag == GBD_PCIProductID) && (*out & 0xffffu)==0 && (*out >> 16))
+        *out >>= 16;
 }
 
 static void print_str(const char *label, uint32 v)
@@ -125,14 +130,24 @@ static void print_boards(void)
         board_value(b, GBD_BoardDriver, &bdrv);
         board_value(b, GBD_ChipDriver, &cdrv);
         printf("board %lu:\n", (unsigned long)b);
-        print_str("name", name);
+        const struct RChipInfo *in=(const struct RChipInfo *)IExec->FindNamedMemory(RCHIP_INFO_SPACE,RCHIP_INFO_NAME);
+        BOOL own=rchip_info_valid(in) && in->vendor==ven && in->device==prod;
+        if ((!name || !IExec->TypeOfMem((APTR)name)) && own)
+            printf("  %-18s %.15s (driver report)\n", "name",in->chip);
+        else print_str("name", name);
         printf("  %-18s %04lx:%04lx\n", "PCI vendor:device",
                (unsigned long)ven, (unsigned long)prod);
         print_str("board driver", bdrv);
-        print_str("chip driver", cdrv);
-        printf("  %-18s %lu KB, free %lu KB, largest block %lu KB\n", "memory",
-               (unsigned long)(total / 1024), (unsigned long)(freem / 1024),
-               (unsigned long)(large / 1024));
+        if ((!cdrv || !IExec->TypeOfMem((APTR)cdrv)) && own)
+            printf("  %-18s %s (driver report)\n", "chip driver",rchip_info_module(in));
+        else print_str("chip driver", cdrv);
+        if (total) printf("  %-18s %lu KB, free %lu KB, largest block %lu KB\n", "memory",
+               (unsigned long)(total / 1024), (unsigned long)(freem / 1024), (unsigned long)(large / 1024));
+        else {
+            if (own)
+                printf("  %-18s %lu KB (driver report), free/largest unavailable\n", "memory",(unsigned long)in->p96_kb);
+            else printf("  %-18s unavailable (graphics.library returned zero)\n", "memory");
+        }
         if (intsz || intfree)
             printf("  %-18s %lu KB, free %lu KB\n", "internal memory",
                    (unsigned long)(intsz / 1024), (unsigned long)(intfree / 1024));
@@ -224,7 +239,7 @@ static void rm_words(const char *what, const uint32 *p, int n, uint32 code)
         uint32 v = p[i];
         printf("    %-8s +%3d  0x%08lx", what, i * 4, (unsigned long)v);
         if (code && v - code + 0x200000UL < 0x400000UL)
-            printf("   code: GetResourceVersion %+ld, RadeonHD 3.7 ELF 0x%08lx",
+            printf("   code: GetResourceVersion %+ld, relative reference ELF 0x%08lx (not identification)",
                    (long)(v - code), (unsigned long)(v - code + RHD37_GETRESVER));
         printf("\n");
     }
@@ -272,8 +287,10 @@ static void rm_calls(APTR ctx, struct BitMap *bm)
             return;
         }
     printf("    RM call test (as mesa.library calls it):\n");
-    printf("      chipset (+20): %lu  (63 tahiti, 64 pitcairn, 65 verde, 66 oland)\n",
-           (unsigned long)RMF(rm_f1, 20)(ctx));
+    ULONG chipset = RMF(rm_f1, 20)(ctx);
+    BOOL ni = chipset == 61;
+    if (ni) printf("      CAYMAN requires Mesa Gallium r600 (VLIW4), not radeonsi (GCN). RM tests are not an OpenGL support test.\n");
+    printf("      chipset (+20): %lu  (61 cayman, 63 tahiti, 64 pitcairn, 65 verde, 66 oland)\n", (unsigned long)chipset);
     if (rm_fn(c, 120)) {
         CONST_STRPTR n = RMF(rm_n1, 120)(ctx);
         printf("      card name (+120): \"%s\"\n", n && IExec->TypeOfMem((APTR)n) ? (const char *)n : "?");
@@ -285,7 +302,7 @@ static void rm_calls(APTR ctx, struct BitMap *bm)
     /* buffers with mesa.library's flags: 17 = GTT first, 20 = VRAM first */
     static const uint32 fl[] = { 17, 20, 97, 276 };
     APTR buf[4] = { 0 };
-    uint32 *cpu17 = NULL; uint64 gpu17 = 0;
+    uint32 *cpu17 = NULL; uint64 gpu17 = 0, gpu20 = 0;
     for (int i = 0; i < 4; i++) {
         buf[i] = RMF(rm_p4, 68)(ctx, 65536, 8, fl[i]);
         if (!buf[i]) { printf("      AllocBuffer(64 KB, align 2^8, flags %lu) (+68): failed\n", (unsigned long)fl[i]); continue; }
@@ -302,6 +319,7 @@ static void rm_calls(APTR ctx, struct BitMap *bm)
         if (wc && wc[4] != 65536) printf(" (view size %lu?)", (unsigned long)wc[4]);
         printf("\n");
         if (i == 0 && wc && wg) { cpu17 = (uint32 *)wc[0]; gpu17 = ((uint64)wg[2] << 32) | wg[3]; }
+        if (i == 1 && heap == 4 && wg) gpu20 = ((uint64)wg[2] << 32) | wg[3];
         if (vc) RMF(rm_v3, 80)(ctx, vc, 0);
         if (vg) RMF(rm_v3, 80)(ctx, vg, 0);
     }
@@ -347,30 +365,58 @@ static void rm_calls(APTR ctx, struct BitMap *bm)
         printf("      GetIB(32 KB) (+28): CPU 0x%08lx, size %lu, GPU 0x%02lx%08lx (+32: 0x%02lx%08lx)\n",
                (unsigned long)iw[0], (unsigned long)iw[1], (unsigned long)iw[4], (unsigned long)iw[5],
                (unsigned long)(ig >> 32), (unsigned long)ig);
-        if (!cpu17 || !iw[0])
+        if (!cpu17 || !iw[0]) {
             printf("      no GTT buffer with CPU and GPU view: command buffer not submitted\n");
+            goto free_test_ib;
+        }
         else {
             volatile uint32 *cmd = (volatile uint32 *)iw[0];
-            cpu17[0] = cpu17[1] = 0xDEADBEEF;
-            IExec->CacheClearE(cpu17, 64, CACRF_ClearD);
-            if (vcpu) vcpu[0] = 0xDEADBEEF;
+            cpu17[0] = cpu17[1] = cpu17[2] = cpu17[3] = 0xDEADBEEF;
+            if (ni && gpu20) for (unsigned j=0;j<4;j++) { cpu17[16+j]=0x1234abcd ^ (j*0x1020304u); cpu17[32+j]=0xdeadbeef; }
+            IExec->CacheClearE(cpu17, ni && gpu20 ? 192 : 64, CACRF_ClearD);
+            if (vcpu) { vcpu[0] = 0xDEADBEEF; vcpu[1] = 0xDEADBEEF; }
             uint32 n = 0;
-            cmd[n++] = 0xC0033700;      /* PACKET3 WRITE_DATA, 3 */
-            cmd[n++] = (5u << 8) | (1u << 20);  /* memory, write confirm */
-            cmd[n++] = (uint32)gpu17;
-            cmd[n++] = (uint32)(gpu17 >> 32);
-            cmd[n++] = 0x12345678;
+            if (ni) { /* evergreen_ring_ib_execute: native MEM_WRITE, two dwords. */
+                if (!radeon_ni_mem_write_pair(cmd+n,gpu17,0x12345678,0x11223344)) {
+                    printf("      NI MEM_WRITE: unaligned GTT target; test skipped\n");
+                    goto free_test_ib;
+                }
+                n+=5;
+            } else {
+                cmd[n++] = 0xC0033700;
+                cmd[n++] = (5u << 8) | (1u << 20);
+                cmd[n++] = (uint32)gpu17;
+                cmd[n++] = (uint32)(gpu17 >> 32);
+                cmd[n++] = 0x12345678;
+            }
             cmd[n++] = 0xC0033700;
             cmd[n++] = (1u << 8) | (1u << 20);  /* memory over GRBM */
-            cmd[n++] = (uint32)gpu17 + 4;
+            cmd[n++] = (uint32)gpu17 + (ni ? 8 : 4);
             cmd[n++] = (uint32)(gpu17 >> 32);
             cmd[n++] = 0x23456789;
             if (vcpu) {
-                cmd[n++] = 0xC0033700;
-                cmd[n++] = (5u << 8) | (1u << 20);
-                cmd[n++] = (uint32)vgpu;
-                cmd[n++] = (uint32)(vgpu >> 32);
-                cmd[n++] = 0x3456789A;
+                if (ni) {
+                    if (!radeon_ni_mem_write_pair(cmd+n,vgpu,0x3456789A,0x55667788)) {
+                        printf("      NI MEM_WRITE: unaligned bitmap target; test skipped\n");
+                        goto free_test_ib;
+                    }
+                    n+=5;
+                } else {
+                    cmd[n++] = 0xC0033700;
+                    cmd[n++] = (5u << 8) | (1u << 20);
+                    cmd[n++] = (uint32)vgpu;
+                    cmd[n++] = (uint32)(vgpu >> 32);
+                    cmd[n++] = 0x3456789A;
+                }
+            }
+            if (ni && gpu20) {
+                /* Native CP_DMA: actual invisible VRAM roundtrip via RM allocations. */
+                uint64 ss[2]={gpu17+64,gpu20}, dd[2]={gpu20,gpu17+128};
+                for (unsigned j=0;j<2;j++) {
+                    cmd[n++]=0xC0044100; cmd[n++]=(uint32)ss[j];
+                    cmd[n++]=(uint32)(ss[j]>>32)|(1u<<31); cmd[n++]=(uint32)dd[j];
+                    cmd[n++]=(uint32)(dd[j]>>32); cmd[n++]=16;
+                }
             }
             ULONG seq = RMF(rm_s3, 36)(ctx, ib, n);
             printf("      SubmitIB(%lu dwords) (+36): sequence %lu\n", (unsigned long)n, (unsigned long)seq);
@@ -382,8 +428,16 @@ static void rm_calls(APTR ctx, struct BitMap *bm)
                 printf("      IsDone (+52): %s after %lu ms", d ? "yes" : "NO", now_ms() - t0);
                 if (d) printf(", WaitDone (+56): %lu", (unsigned long)RMF(rm_f3, 56)(ctx, seq, 0));
                 printf("\n");
-                IExec->CacheClearE(cpu17, 64, CACRF_InvalidateD);
-                uint32 v = cpu17[0], v1 = cpu17[1], v2 = vcpu ? vcpu[0] : 0;
+                IExec->CacheClearE(cpu17, ni && gpu20 ? 192 : 64, CACRF_InvalidateD);
+                if (ni && gpu20) {
+                    unsigned bad=0;
+                    for (unsigned j=0;j<4;j++) if(cpu17[32+j]!=(0x1234abcd ^ (j*0x1020304u))) bad++;
+                    printf("      NI RM CP_DMA GTT -> invisible VRAM -> GTT: %s (%u/4 words wrong)\n", d && !bad ? "PASS":"FAIL",bad);
+                }
+                uint32 v = cpu17[0], v1 = cpu17[ni ? 2 : 1], v2 = vcpu ? vcpu[0] : 0;
+                if (ni) printf("      NI native MEM_WRITE (second dword): GTT %08lx%s, VRAM %08lx%s\n",
+                    (unsigned long)cpu17[1], cpu17[1]==0x11223344 || cpu17[1]==0x44332211 ? " OK":" FAIL",
+                    (unsigned long)(vcpu?vcpu[1]:0), !vcpu?" n/a":vcpu[1]==0x55667788 || vcpu[1]==0x88776655?" OK":" FAIL");
                 printf("      GPU wrote into GTT (memory):        0x%08lx  %s\n", (unsigned long)v,
                        v == 0x12345678 ? "OK" : v == 0x78563412 ? "OK (bytes swapped: CP writes little-endian)" :
                        v == 0xDEADBEEF ? "NOTHING WRITTEN" : "WRONG");
@@ -396,6 +450,10 @@ static void rm_calls(APTR ctx, struct BitMap *bm)
                     printf("      bitmap in card memory for the VRAM write: not available\n");
             }
         }
+        goto next_test_ib;
+free_test_ib:
+        RMF(rm_v3, 40)(ctx, ib, 0);
+next_test_ib:;
         /* an unsubmitted IB goes back with FreeIB */
         APTR ib2 = RMF(rm_p2, 28)(ctx, 0x8000);
         if (ib2) { RMF(rm_v3, 40)(ctx, ib2, 0); printf("      second GetIB + FreeIB (+40): done\n"); }
@@ -569,7 +627,7 @@ static unsigned long time_comp(uint32 op, struct BitMap *s, struct BitMap *d,
     if (*err != COMPERR_Success) return 0;
     G->WaitBlit();
     t0 = now_ms();
-    do { comp(op, s, d, p); n++; el = now_ms() - t0; } while (el < LOOP_MS && n < 20000);
+    do { *err=comp(op, s, d, p); if (*err != COMPERR_Success) { G->WaitBlit(); return 0; } n++; el = now_ms() - t0; } while (el < LOOP_MS && n < 20000);
     G->WaitBlit();
     el = now_ms() - t0;
     return n ? (el * 1000UL) / n : 0;
@@ -708,6 +766,39 @@ static int read_acc(struct BitMap *bm, uint32 *out)
     return base != 0;
 }
 
+/* Disambiguate component min/max from a destination-only software path.
+ * Read the actual stored pixels rather than reconstructing them from a ramp. */
+static void minmax_oracle(struct BitMap *friend_bm)
+{
+    static const uint32 sv[]={0xffff0000,0xff0000ff,0x00ffffff,0xffffffff,0x8000ff00,0x40ff8000,0x010000ff,0x80808080};
+    static const uint32 dv[]={0xff0000ff,0xffff0000,0xffffffff,0x00ffffff,0x80ff0000,0xc00080ff,0xfeff0000,0x40808080};
+    struct BitMap *s=new_bm(ACC_N,ACC_N,friend_bm), *d=new_bm(ACC_N,ACC_N,friend_bm);
+    static uint32 actual_s[ACC_N*ACC_N], actual_d[ACC_N*ACC_N], result[ACC_N*ACC_N];
+    struct cpar p={0}; p.sw=p.sh=p.dw=p.dh=ACC_N; p.flags=COMPFLAG_ForceSoftware;
+    printf("\n  Maximum/Minimum software oracle (opaque, transparent and partial alpha):\n");
+    if(!s || !d) goto out;
+    for(uint32 op=13;op<=14;op++) {
+        BOOL ready=TRUE;
+        for(unsigned j=0;j<2;j++) {
+            uint32 ob=0,base=0,bpr=0; APTR lk=lock_bm(j?d:s,&ob,&base,&bpr);
+            if(!lk) { ready=FALSE; break; }
+            if(!base || bpr<ACC_N*4) ready=FALSE;
+            if(ready) for(unsigned y=0;y<ACC_N;y++) for(unsigned x=0;x<ACC_N;x++)
+                ((uint32 *)(base+y*bpr))[x]=(j?dv:sv)[x&7u];
+            G->UnlockBitMap(lk);
+            if(!ready) break;
+        }
+        if(!ready || !read_acc(s,actual_s) || !read_acc(d,actual_d)) break;
+        uint32 err=comp(op,s,d,&p); G->WaitBlit();
+        printf("    %s: %s\n",op_name[op],err_name(err));
+        if(!err && read_acc(d,result)) for(unsigned x=0;x<8;x++)
+            printf("      S=%08lx D=%08lx SW=%08lx\n",(unsigned long)actual_s[x],(unsigned long)actual_d[x],(unsigned long)result[x]);
+    }
+out:
+    if(s) G->FreeBitMap(s);
+    if(d) G->FreeBitMap(d);
+}
+
 /* sfr/dfr: friend for source / destinations (NULL: bitmap in main memory) */
 static void composite_accuracy_one(const struct BitMap *sfr, const struct BitMap *dfr, const char *what,
                                    int variant)        /* 0.49: 1 mask, 2 colour + mask, 3 Color1Modulate */
@@ -738,6 +829,16 @@ static void composite_accuracy_one(const struct BitMap *sfr, const struct BitMap
         if (e1 != COMPERR_Success || e2 != COMPERR_Success) {
             printf("  %-14s not compared (driver: %s, software: %s)\n", op_name[op],
                    err_name(e1), err_name(e2));
+            if (e2==COMPERR_Success && variant==0 && op>=13 && read_acc(db,rb)) {
+                static const unsigned samples[]={0,1,31,63,31*64,31*64+31,63*64,4095};
+                for (unsigned j=0;j<sizeof(samples)/sizeof(samples[0]);j++) {
+                    unsigned i=samples[j];
+                    unsigned x=i%64,y=i/64;
+                    uint32 a=x*255/63,b=y*255/63;
+                    uint32 spix=(b<<24)|(a<<16)|0x30e0, dpix=(a<<24)|0xc00000|(b<<8)|0x20;
+                    printf("    software oracle %s (%u,%u): src %08lx dst %08lx result %08lx\n",op_name[op],x,y,(unsigned long)spix,(unsigned long)dpix,(unsigned long)rb[i]);
+                }
+            }
             continue;
         }
         ok = read_acc(da, ra) && read_acc(db, rb);
@@ -750,7 +851,10 @@ static void composite_accuracy_one(const struct BitMap *sfr, const struct BitMap
                 if (d > md[k]) md[k] = d;
                 if (d > worst) worst = d;
             }
-            if (worst > 2) bad++;
+            if (worst > 2) {
+                if (!bad && variant==0) printf("    %s first difference (%lu,%lu): HW %08lx SW %08lx\n",op_name[op],(unsigned long)(i%ACC_N),(unsigned long)(i/ACC_N),(unsigned long)ra[i],(unsigned long)rb[i]);
+                bad++;
+            }
         }
         printf("  %-14s %3d %3d %3d %3d   %s (%d of %d pixels differ by more than 2)\n",
                op_name[op], md[0], md[1], md[2], md[3],
@@ -775,6 +879,7 @@ static void composite_accuracy(const struct BitMap *fr)
     composite_accuracy_one(fr, fr, "8-bit alpha mask (main memory) on a source bitmap", 1);
     composite_accuracy_one(fr, fr, "solid colour through 8-bit alpha mask (CompositeSrcMask)", 2);
     composite_accuracy_one(fr, fr, "Color1Modulate", 3);
+    minmax_oracle((struct BitMap *)fr);
 }
 
 static const char *verdict(unsigned long mpix10)   /* MPixel/s * 10 */
@@ -960,6 +1065,15 @@ int radeon_gfx_report(void)
     }
     printf("graphics.library %lu.%lu\n", (unsigned long)gfxbase->lib_Version,
            (unsigned long)gfxbase->lib_Revision);
+    {
+        const struct RChipInfo *in = (const struct RChipInfo *)IExec->FindNamedMemory(RCHIP_INFO_SPACE, RCHIP_INFO_NAME);
+        if (rchip_info_valid(in))
+            printf("Active Radeon-Skeleton driver: %s %s (PCI %04x:%04x at %u:%u.%u)\n",
+                   rchip_info_module(in), in->driver, (unsigned)in->vendor, (unsigned)in->device,
+                   (unsigned)in->bus, (unsigned)in->dev, (unsigned)in->fn);
+        else
+            printf("Active Radeon-Skeleton driver: not identified; see graphics.library board data\n");
+    }
     print_boards();
 
     scr = I->LockPubScreen(NULL);
@@ -989,8 +1103,8 @@ int radeon_gfx_report(void)
     describe_bm("src", src, 512, 512);
     describe_bm("dst", dst, 512, 512);
     describe_bm("ram", ram, 512, 512);
-    printf("  board 0 memory used by the bitmaps: %ld KB\n",
-           (long)((free0 - free1) / 1024));
+    if (free0 && free1 && free0 >= free1) printf("  board 0 memory used by the bitmaps: %ld KB\n", (long)((free0-free1)/1024));
+    else printf("  board 0 memory usage delta: unavailable\n");
 
     /* 0.50: blits with the main-memory bitmap before anything else used it:
      * graphics.library may move such a bitmap into card memory on its own
@@ -1010,7 +1124,16 @@ int radeon_gfx_report(void)
     composite_matrix(src, dst, &nok, &nfb);
     printf("\n[stage 2/5] composite speed\n");
     composite_speed(src, dst, "board -> board");
-    composite_speed(ram, dst, "main memory -> board (GART from 0.46)");
+    {
+        struct BitMap *fresh=new_bm(512,512,NULL);
+        if (fresh) {
+            fill_pattern(fresh,512,512);
+            describe_bm("RAM benchmark source before",fresh,512,512);
+            composite_speed(fresh,dst,"requested RAM source -> board (bitmap placement may change)");
+            describe_bm("RAM benchmark source after",fresh,512,512);
+            G->FreeBitMap(fresh);
+        } else printf("RAM composite benchmark: fresh allocation failed\n");
+    }
     composite_mask_speed(dst);
     printf("\n[stage 3/5] 2D rates\n");
     describe_bm("ram", ram, 512, 512);
