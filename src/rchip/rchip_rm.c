@@ -34,13 +34,13 @@
  *     available is the free main memory, AmigaOS cannot page it out)
  *   4 VRAM behind the CPU aperture (BAR0, 256 MB: about 1.75 GB on a 2 GB card),
  *     GPU only -- Picasso96 never uses it, so 2D is not affected
- *   (3, CPU-visible VRAM, is not offered: it would come out of Picasso96's
- *   memory; RadeonHD's preference lists fall through to 2 or 4)
+ *   3 CPU-visible VRAM: SI borrows bounded ranges from the shared P96
+ *     allocator, with independent ownership and fence-deferred release.
  * Heap choice by the flags exactly as RadeonHD.chip 3.7 does it.
  *
  * Everything runs only when mesa.library opens the resource; the 2D
  * drawing does not change.  A client command buffer goes through the same
- * ring (radeon_si_gfx_client_ib: barrier, INDIRECT_BUFFER, 2D state again).
+ * ring (barrier, INDIRECT_BUFFER, fence; legacy restore or explicit NOP opt-in).
  */
 #include "rchip/rchip.h"
 #include <proto/exec.h>
@@ -49,6 +49,10 @@
 #include <exec/resident.h>
 #include <exec/exectags.h>
 #include <interfaces/expansion.h>
+#include "rchip/rm_topology_native.h"
+#include "rchip/rm_ib_reuse.h"
+#include "rchip/rm_heaps_native.h"
+#include "rchip/rm_gtt_pool.h"
 
 #define RM_MAGIC_CTX   0x524D4358UL     /* 'RMCX' */
 #define RM_MAGIC_DEFER 0x524D4446UL     /* pending free, not a live client buffer */
@@ -74,7 +78,15 @@ struct rm_buf {                 /* mesa.library reads +52 (heap) */
     uint32  vram_off;
     uint32  free_seq;           /* deferred free: after this fence */
     uint32  views;              /* outstanding LockView handles */
+    BOOL    cpu_ci;             /* full driver-owned BAR interval verified */
     struct rm_buf *next;
+    uint32  dma_n;              /* heap 2: entries of the started DMA */
+};
+
+struct rm_gtt_blk {             /* pooled heap-2 block: locked, DMA started */
+    struct rm_gtt_blk *next;
+    APTR    mem;
+    uint32  bytes, dma_n;
 };
 
 struct rm_view {                /* 8 words, as mesa.library checks them */
@@ -97,6 +109,7 @@ struct rm_ib {                  /* mesa.library reads words 0, 1, 4, 5 */
     uint32  seq;                /* submitted: free again once this fence is passed */
     BOOL    busy;               /* handed to the client */
     BOOL    submitted;
+    uint64_t serial;            /* accepted context submission ordinal */
     struct rm_ib *next;
 };
 
@@ -118,6 +131,7 @@ struct rm_ctx {
     /* private */
     uint32  magic;
     struct rm_ib *ibs;
+    uint64_t submit_serial;     /* private; RM v1 offsets unchanged */
     char card_name[64]; /* shared allocation, lifetime of this context */
 };
 
@@ -137,13 +151,15 @@ struct rm_pool {
     uint32  start[RM_RANGES], len[RM_RANGES];
     int     n;
     uint32  base;
-    uint32  total;
+    uint32  total, free_units;
 };
 
 /* one RM per system (one board) */
 static struct {
     struct RChip *rc;
     struct rm_res *res;
+    struct RMTopoResource *topology;
+    struct RMHeapResource *heaps;   /* heap capacities for mesa.library */
     struct SignalSemaphore sem;     /* RM data */
     struct SignalSemaphore cp;      /* LockCP */
     struct GraphicsIFace *IGfx;
@@ -153,28 +169,35 @@ static struct {
     uint32  last_seq;
     const char *why;                /* why the last heap_alloc failed */
     uint32  fails_logged;
+    uint32  visible_bytes;          /* live heap 3 bytes, including deferred */
     uint32  client_ibs;             /* command buffers run (0.57, for the info block) */
+    struct rm_gtt_blk *gtt_pool;    /* newest first */
+    uint32  gtt_pool_bytes, gtt_pool_n;
+    uint32  gtt_pool_hits, gtt_pool_drains;
 } M;
 static BOOL rm_usable(struct RChip *rc)
 {
-    return rc && !rc->resetting && rc->gart && (rc->rs.chip==CHIP_CAYMAN ? (rc->ni_rm_ready && radeon_cayman_render_ok(&rc->rs)) : rc->gfx2d);
+    return rc && !rc->resetting && !rc->gart_quarantined && rc->gart && (rc->rs.chip==CHIP_CAYMAN ? (rc->ni_rm_ready && radeon_cayman_render_ok(&rc->rs)) : rc->gfx2d);
 }
 static BOOL rm_seq_done(struct RadeonState *rs,uint32 seq)
 {
+    if(!M.rc || M.rc->gart_quarantined) return FALSE;
     return rs->chip==CHIP_CAYMAN ? (rm_usable(M.rc) && radeon_cayman_seq_done(rs,seq)) : radeon_si_gfx_seq_done(rs,seq);
 }
 static BOOL rm_seq_wait(struct RadeonState *rs,uint32 seq)
 {
+    if(!M.rc || M.rc->gart_quarantined) return FALSE;
     return rs->chip==CHIP_CAYMAN ? rm_seq_done(rs,seq) : radeon_si_gfx_seq_wait(rs,seq);
 }
 static BOOL rm_sync(struct RadeonState *rs)
 {
+    if(!M.rc || M.rc->gart_quarantined) return FALSE;
     return rs->chip==CHIP_CAYMAN ? (rm_usable(M.rc) && radeon_cayman_raster_sync(rs)) : radeon_si_gfx_sync(rs);
 }
-static BOOL rm_submit(struct RChip *rc,uint64 addr,uint32 ndw,uint32 *seq)
+static BOOL rm_submit(struct RChip *rc,uint64 addr,uint32 ndw,uint32 *seq,BOOL defer_2d)
 {
     if (!rm_usable(rc)) return FALSE;
-    if (rc->rs.chip!=CHIP_CAYMAN) return radeon_si_gfx_client_ib(&rc->rs,addr,ndw,seq);
+    if (rc->rs.chip!=CHIP_CAYMAN) return radeon_si_gfx_client_ib_mode(&rc->rs,addr,ndw,seq,defer_2d);
     if (!rc->ni_rm_ready || !rc->gart) return FALSE;
     if (!rchip_accel_idle_checked_locked(rc) || rc->ring_busy || !rc->accel || !radeon_cayman_client_ib(&rc->rs,addr,ndw,seq)) {
         rc->ni_rm_ready=FALSE;
@@ -193,7 +216,7 @@ static void pool_init(struct rm_pool *p, uint32 start, uint32 len, uint32 base)
     p->start[0] = start;
     p->len[0] = len;
     p->base = base;
-    p->total = len;
+    p->total = p->free_units = len;
 }
 
 static BOOL pool_alloc(struct rm_pool *p, uint32 size, uint32 align, uint32 *off)
@@ -219,6 +242,7 @@ static BOOL pool_alloc(struct rm_pool *p, uint32 size, uint32 align, uint32 *off
             p->n--;
         }
         *off = s;
+        p->free_units -= size;
         return TRUE;
     }
     return FALSE;
@@ -242,18 +266,21 @@ static void pool_release(struct rm_pool *p, uint32 off, uint32 size)
         for (int k = p->n; k > i; k--) { p->start[k] = p->start[k - 1]; p->len[k] = p->len[k - 1]; }
         p->start[i] = off; p->len[i] = size;
         p->n++;
-    }                                   /* else: the range is lost (cannot happen in practice) */
+    } else {
+        DCHIP("rm: free range table full; range retained");
+        return;
+    }
+    p->free_units += size;
 }
 
 static uint32 pool_free(const struct rm_pool *p, uint32 *largest)
 {
-    uint32 sum = 0, big = 0;
-    for (int i = 0; i < p->n; i++) {
-        sum += p->len[i];
-        if (p->len[i] > big) big = p->len[i];
+    if (largest) {
+        uint32 big=0;
+        for(int i=0;i<p->n;i++) if(p->len[i]>big) big=p->len[i];
+        *largest=big;
     }
-    if (largest) *largest = big;
-    return sum;
+    return p->free_units;
 }
 
 /* 0.57: RM counters into the info block (rchip_info.c); RM semaphore held */
@@ -263,7 +290,7 @@ void rchip_rm_info(void)
         return;
     uint32 gfree = pool_free(&M.gtt, NULL), vfree = pool_free(&M.vram, NULL);
     rchip_info_rm(M.rc->rm_ctx_open, M.rc->rm_bufs, M.rc->rm_fails,
-                  (M.gtt.total - gfree) * 4, (M.vram.total - vfree) >> 10, M.client_ibs);
+                  (M.gtt.total - gfree) * 4, (uint32)(((uint64)(M.vram.total - vfree)+M.visible_bytes) >> 10), M.client_ibs);
 }
 
 uint32 rchip_rm_vram_mb(void)
@@ -287,6 +314,74 @@ static void gart_release(uint32 first, uint32 n)
         radeon_si_gart_unmap(RCHIP_GART_RM_FIRST + k);
     radeon_si_gart_flush(&M.rc->rs);
     pool_release(&M.gtt, first, n);
+}
+
+/* ---- heap 2: pool of freed blocks (Linux ttm_pool) ---------------------
+ * RM semaphore held.  A pooled block keeps AVT_Lock and its StartDMA; it
+ * leaves the pool with EndDMA + FreeVec. */
+static void gtt_blk_release(APTR mem, uint32 bytes)
+{
+    IEXEC->EndDMA(mem, bytes, 0);
+    IEXEC->FreeVec(mem);
+}
+
+static APTR gtt_pool_take(uint32 bytes, uint32 *dma_n)
+{
+    for (struct rm_gtt_blk **pp = &M.gtt_pool; *pp; pp = &(*pp)->next) {
+        struct rm_gtt_blk *k = *pp;
+        if (!rm_gtt_pool_fits(k->bytes, bytes))
+            continue;
+        *pp = k->next;
+        APTR mem = k->mem;
+        *dma_n = k->dma_n;
+        M.gtt_pool_bytes -= k->bytes;
+        M.gtt_pool_n--;
+        IEXEC->FreeVec(k);
+        if (!M.gtt_pool_hits++)
+            DCHIP("rm: GTT pool: first block reused (%lu KB, still pooled %lu KB in %lu blocks)",
+                  (unsigned long)(bytes >> 10), (unsigned long)(M.gtt_pool_bytes >> 10),
+                  (unsigned long)M.gtt_pool_n);
+        return mem;
+    }
+    return NULL;
+}
+
+static void gtt_pool_evict_oldest(void)
+{
+    struct rm_gtt_blk **pp = &M.gtt_pool;
+    if (!*pp) return;
+    while ((*pp)->next) pp = &(*pp)->next;
+    struct rm_gtt_blk *k = *pp;
+    *pp = NULL;
+    M.gtt_pool_bytes -= k->bytes;
+    M.gtt_pool_n--;
+    gtt_blk_release(k->mem, k->bytes);
+    IEXEC->FreeVec(k);
+}
+
+static void gtt_pool_give(APTR mem, uint32 bytes, uint32 dma_n)
+{
+    struct rm_gtt_blk *k = rm_gtt_pool_eligible(bytes) ? (struct rm_gtt_blk *)
+        IEXEC->AllocVecTags(sizeof(*k), AVT_Type, MEMF_SHARED, TAG_DONE) : NULL;
+    if (!k) { gtt_blk_release(mem, bytes); return; }
+    while (rm_gtt_pool_must_evict(bytes, M.gtt_pool_bytes, M.gtt_pool_n))
+        gtt_pool_evict_oldest();
+    k->mem = mem; k->bytes = bytes; k->dma_n = dma_n;
+    k->next = M.gtt_pool;
+    M.gtt_pool = k;
+    M.gtt_pool_bytes += bytes;
+    M.gtt_pool_n++;
+}
+
+/* main memory short: give every pooled block back to exec */
+static void gtt_pool_drain(void)
+{
+    if (!M.gtt_pool_n) return;
+    uint32 kb = M.gtt_pool_bytes >> 10, n = M.gtt_pool_n;
+    while (M.gtt_pool) gtt_pool_evict_oldest();
+    if (!M.gtt_pool_drains++)
+        DCHIP("rm: GTT pool: main memory short, %lu KB in %lu blocks given back",
+              (unsigned long)kb, (unsigned long)n);
 }
 
 /* ---- heap 4: VRAM above 256 MB ---------------------------------------- */
@@ -320,10 +415,24 @@ static BOOL heap_alloc(struct rm_buf *b, uint32 heap, uint32 size, uint32 align)
         uint32 n = bytes >> 12;
         int first = gart_alloc(n, align);
         if (first < 0) { M.why = "GTT: no free GART range of that size"; return FALSE; }
-        b->mem = IEXEC->AllocVecTags(bytes, AVT_Type, MEMF_SHARED, AVT_Alignment, 4096,
-                                     AVT_Lock, TRUE, AVT_ClearWithValue, 0, TAG_DONE);
-        if (!b->mem) { gart_release(first, n); M.why = "GTT: no main memory to lock"; return FALSE; }
-        uint32 ne = IEXEC->StartDMA(b->mem, bytes, 0);
+        /* a pooled block is still locked and its DMA started; it is
+         * cleared again and written back from the data cache, as a fresh
+         * block is by AVT_ClearWithValue and StartDMA */
+        uint32 ne = 0;
+        b->mem = gtt_pool_take(bytes, &ne);
+        if (b->mem) {
+            __builtin_memset(b->mem, 0, bytes);
+            IEXEC->CacheClearE(b->mem, bytes, CACRF_ClearD);
+        } else {
+            for (int tries = 0; tries < 2 && !b->mem; tries++) {
+                if (tries) gtt_pool_drain();
+                b->mem = IEXEC->AllocVecTags(bytes, AVT_Type, MEMF_SHARED, AVT_Alignment, 4096,
+                                             AVT_Lock, TRUE, AVT_ClearWithValue, 0, TAG_DONE);
+                if (!M.gtt_pool_n) break;
+            }
+            if (!b->mem) { gart_release(first, n); M.why = "GTT: no main memory to lock"; return FALSE; }
+            ne = IEXEC->StartDMA(b->mem, bytes, 0);
+        }
         struct DMAEntry *e = ne && ne<=n ? (struct DMAEntry *)IEXEC->AllocVecTags(ne * sizeof(*e),
                                     AVT_Type, MEMF_SHARED, TAG_DONE) : NULL;
         if (!e) {
@@ -358,10 +467,34 @@ static BOOL heap_alloc(struct rm_buf *b, uint32 heap, uint32 size, uint32 align)
         radeon_si_gart_flush(&rc->rs);
         b->gart_first = (uint32)first;
         b->gart_pages = n;
+        b->dma_n = ne;
         b->cpu = b->mem;
         uint64 g = rc->gart_start + (uint64)(RCHIP_GART_RM_FIRST + first) * 4096;
         b->gpu_hi = (uint32)(g >> 32);
         b->gpu_lo = (uint32)g;
+        break;
+    }
+    case 3: {
+        uint32 off;
+        /* Keep NI/Cayman allocation behaviour intact. SI CPU-visible BOs
+         * use the same BAR and CPU access semantics as P96. */
+        if (rc->rs.chip<CHIP_TAHITI || rc->rs.chip>CHIP_HAINAN ||
+            !rchip_mem_rm_alloc(rc,bytes,align,&off)) {
+            M.why="visible VRAM: no eligible shared range"; return FALSE;
+        }
+        /* rchip_init requests CI across the whole aperture. Do not expose
+         * a persistent CPU mapping unless the OS confirms the attributes. */
+        uint32 a=radeon_mmu_get_attrs(IEXEC,(uint32)(rc->vram_cpu+off));
+        uint32 z=radeon_mmu_get_attrs(IEXEC,(uint32)(rc->vram_cpu+off+bytes-1));
+        if(a==0xffffffffu || z==0xffffffffu || !(a&2u) || !(z&2u)) {
+            rchip_mem_rm_free(rc,off,bytes);
+            M.why="visible VRAM: CPU cache attributes not confirmed"; return FALSE;
+        }
+        b->vram_off=off; b->cpu=(APTR)(rc->vram_cpu+off);
+        b->cpu_ci=radeon_mmu_ci_range(IEXEC,(uint32)b->cpu,bytes);
+        uint64 g=rc->fb_gpu+off;
+        b->gpu_hi=(uint32)(g>>32); b->gpu_lo=(uint32)g;
+        M.visible_bytes+=bytes;
         break;
     }
     case 4: {
@@ -391,8 +524,11 @@ static void heap_free(struct rm_buf *b)
         break;
     case 2:
         gart_release(b->gart_first, b->gart_pages);
-        IEXEC->EndDMA(b->mem, b->alloc, 0);
-        IEXEC->FreeVec(b->mem);
+        gtt_pool_give(b->mem, b->alloc, b->dma_n);
+        break;
+    case 3:
+        if(rchip_mem_rm_free(M.rc,b->vram_off,b->alloc)) M.visible_bytes-=b->alloc;
+        else DCHIP("rm: heap 3 ownership mismatch; range retained");
         break;
     case 4:
         vram_release(b->vram_off, b->alloc);
@@ -406,7 +542,7 @@ static void heap_free(struct rm_buf *b)
 /* free what the GPU is done with (RM semaphore held) */
 static void reap(void)
 {
-    if(M.rc && M.rc->rs.chip==CHIP_CAYMAN && !rm_usable(M.rc)) return;
+    if(!M.rc || M.rc->gart_quarantined || (M.rc->rs.chip==CHIP_CAYMAN && !rm_usable(M.rc))) return;
     struct rm_buf **pp = &M.deferred;
     while (*pp) {
         struct rm_buf *b = *pp;
@@ -418,20 +554,37 @@ static void reap(void)
     }
 }
 
-/* 0.60h test switch (ENV:radeon.chip/rm_vram = off): heap 4 is not used,
+/* Test switch (ENV:radeon.chip/rm_vram = off): heaps 3 and 4 are not used,
  * those buffers go to the GTT (heap 2) -- RadeonHD.chip gives mesa.library
  * every buffer CPU-visible in main memory (radeon_probe stage 0 under it) */
 static volatile BOOL g_rm_vram = TRUE;
+/* ENV:radeon.chip/rm_vram3 = off: only heap 3 (CPU-visible VRAM shared
+ * with Picasso96) is not used; heap 4 stays.  ENV:radeon.chip/defer_2d =
+ * off: restore the 2D state after every client command buffer again. */
+static volatile BOOL g_rm_vram3 = TRUE;
+static volatile BOOL g_defer_2d = TRUE;
 
 void rchip_rm_forget(void)
 {
     __builtin_memset(&M, 0, sizeof(M));
     g_rm_vram = TRUE;
+    g_rm_vram3 = TRUE;
+    g_defer_2d = TRUE;
 }
 
 void rchip_rm_set_vram(BOOL on)
 {
     g_rm_vram = on;
+}
+
+void rchip_rm_set_vram3(BOOL on)
+{
+    g_rm_vram3 = on;
+}
+
+void rchip_rm_set_defer_2d(BOOL on)
+{
+    g_defer_2d = on;
 }
 
 static struct rm_buf *buf_new(uint32 size, uint32 log2_align, uint32 flags)
@@ -450,7 +603,7 @@ static struct rm_buf *buf_new(uint32 size, uint32 log2_align, uint32 flags)
     b->magic = RM_MAGIC_BUF;
     b->size = size;
     for (; *l; l++)
-        if (*l != 3 && heap_alloc(b, (*l == 4 && !g_rm_vram) ? 2 : *l, size, align)) {
+        if ((*l != 3 || (g_rm_vram && g_rm_vram3)) && heap_alloc(b, (*l == 4 && !g_rm_vram) ? 2 : *l, size, align)) {
             M.rc->rm_bufs++;
             return b;
         }
@@ -484,14 +637,17 @@ static CONST_STRPTR ctx_cardname(struct rm_ctx *c)
 
 static struct rm_ib *ctx_getib(struct rm_ctx *c, uint32 bytes)
 {
-    if (!CTX_OK(c) || (M.rc->rs.chip==CHIP_CAYMAN && !M.rc->ni_rm_ready) || !bytes || bytes > 0x100000) return NULL;
+    if (!CTX_OK(c) || M.rc->gart_quarantined || (M.rc->rs.chip==CHIP_CAYMAN && !M.rc->ni_rm_ready) || !bytes || bytes > 0x100000) return NULL;
     IEXEC->ObtainSemaphore(&M.sem);
     reap();
     struct rm_ib *ib;
-    for (ib = c->ibs; ib; ib = ib->next)        /* a free one of that size */
-        if (!ib->busy && ib->size == bytes &&
-            (!ib->submitted || rm_seq_done(&M.rc->rs, ib->seq)))
-            break;
+    const unsigned depth = (M.rc->rs.chip>=CHIP_TAHITI && M.rc->rs.chip<=CHIP_HAINAN) ? 4u : 1u;
+    for (ib = c->ibs; ib; ib = ib->next) {
+        if (ib->size != bytes || ib->busy) continue;
+        if (rchip_rm_ib_reusable(ib->busy,ib->submitted,
+                !ib->submitted || rm_seq_done(&M.rc->rs,ib->seq),
+                c->submit_serial,ib->serial,depth)) break;
+    }
     if (!ib) {
         ib = (struct rm_ib *)IEXEC->AllocVecTags(sizeof(*ib), AVT_Type, MEMF_SHARED,
                                                 AVT_ClearWithValue, 0, TAG_DONE);
@@ -535,12 +691,17 @@ static ULONG ctx_submit(struct rm_ctx *c, struct rm_ib *ib, uint32 ndw)
     IEXEC->ObtainSemaphore(&M.sem);
     struct rm_ib *owned=NULL;
     for(struct rm_ib *q=c->ibs;q;q=q->next) if(q==ib) { owned=q; break; }
-    if(!CTX_OK(c) || !owned || !ib->busy || ndw>ib->size/4 || (rc->rs.chip==CHIP_CAYMAN && !rc->ni_rm_ready)) {
+    if(!CTX_OK(c) || !owned || !ib->busy || ndw>ib->size/4 || rc->gart_quarantined || (rc->rs.chip==CHIP_CAYMAN && !rc->ni_rm_ready)) {
         IEXEC->ReleaseSemaphore(&M.sem);
         if(rc->accel_mutex) IEXEC->MutexRelease(rc->accel_mutex);
         return 0;
     }
     volatile uint32 *p = (volatile uint32 *)ib->cpu;
+    /* Linux model: the next native 2D operation restores its complete
+     * state itself (after the full barrier), so consecutive client IBs
+     * need no restore in between.  All SI chips, any client; switch off
+     * with ENV:radeon.chip/defer_2d = off.  Cayman keeps its own path. */
+    BOOL defer_2d=g_defer_2d && rc->rs.chip>=CHIP_TAHITI && rc->rs.chip<=CHIP_HAINAN;
     while ((ndw & 15) && (ndw + 1) * 4 <= ib->size)  /* type-2 NOPs to 16 dwords */
         p[ndw++] = 0x80000000;
     IEXEC->CacheClearE(ib->cpu, ndw * 4, CACRF_ClearD);
@@ -548,11 +709,12 @@ static ULONG ctx_submit(struct rm_ctx *c, struct rm_ib *ib, uint32 ndw)
     BOOL ok;
     /* Keep the buffer list locked until the sequence is published.
      * FreeBuffer/reap must not see the previous sequence in this window. */
-    ok = rm_submit(rc, ((uint64)ib->gpu_hi << 32) | ib->gpu_lo, ndw, &seq);
+    ok = rm_submit(rc, ((uint64)ib->gpu_hi << 32) | ib->gpu_lo, ndw, &seq,defer_2d);
     ib->busy = FALSE;
     ib->submitted = ok;
     ib->seq = seq;
     if (ok) {
+        ib->serial = ++c->submit_serial;
         c->last_seq = seq;
         M.last_seq = seq;
         M.client_ibs++;
@@ -658,12 +820,12 @@ static void log_alloc_kind(uint32 size, uint32 flags, uint32 heap)
     DCHIP("rm: AllocBuffer flags 0x%lx (first one %lu bytes) -> heap %lu (%s)", (unsigned long)flags,
           (unsigned long)size, (unsigned long)heap,
           heap == 1 ? "main memory, CPU only" : heap == 2 ? "GTT, CPU and GPU"
-          : heap == 4 ? "card memory behind the CPU aperture, GPU only" : "?");
+          : heap == 3 ? "CPU-visible VRAM" : heap == 4 ? "card memory behind the CPU aperture, GPU only" : "?");
 }
 
 static struct rm_buf *ctx_alloc(struct rm_ctx *c, uint32 size, uint32 log2_align, uint32 flags)
 {
-    if (!CTX_OK(c) || (M.rc->rs.chip==CHIP_CAYMAN && !M.rc->ni_rm_ready)) return NULL;
+    if (!CTX_OK(c) || M.rc->gart_quarantined || (M.rc->rs.chip==CHIP_CAYMAN && !M.rc->ni_rm_ready)) return NULL;
     IEXEC->ObtainSemaphore(&M.sem);
     reap();
     M.why = NULL;
@@ -708,7 +870,7 @@ static void ctx_free(struct rm_ctx *c, struct rm_buf *b)
 
 static struct rm_view *ctx_lockview(struct rm_ctx *c, struct rm_buf *b, uint32 flags)
 {
-    if (!CTX_OK(c) || !b) return NULL;
+    if (!CTX_OK(c) || !b || M.rc->gart_quarantined) return NULL;
     IEXEC->ObtainSemaphore(&M.sem);
     if(b->magic!=RM_MAGIC_BUF) { IEXEC->ReleaseSemaphore(&M.sem); return NULL; }
     BOOL cpu = (flags & 3) != 0, gpu = (flags & 12) != 0;
@@ -739,7 +901,8 @@ static struct rm_view *ctx_lockview(struct rm_ctx *c, struct rm_buf *b, uint32 f
     b->views++;
     if (cpu) {
         v->cpu = (uint32)b->cpu;
-        if (b->heap == 2)               /* the GPU may have written it (queries, readback) */
+        if (b->cpu_ci) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        else if (b->heap == 2 || b->heap == 3) /* GPU may have written it (queries, readback) */
             IEXEC->CacheClearE(b->cpu, b->alloc, CACRF_InvalidateD);
     }
     else {
@@ -760,7 +923,8 @@ static void ctx_unlockview(struct rm_ctx *c, struct rm_view *v, ULONG x)
     IEXEC->ObtainSemaphore(&M.sem);
     struct rm_buf *b=(struct rm_buf *)v->buf;
     if(b && (b->magic==RM_MAGIC_BUF || b->magic==RM_MAGIC_DEFER)) {
-        if(v->cpu && b->heap==2) IEXEC->CacheClearE(b->cpu,b->alloc,CACRF_ClearD);
+        if(v->cpu && b->cpu_ci) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        else if(v->cpu && (b->heap==2 || b->heap==3)) IEXEC->CacheClearE(b->cpu,b->alloc,CACRF_ClearD);
         if(b->views) b->views--;
     }
     IEXEC->FreeVec(v);
@@ -891,7 +1055,7 @@ static void res_close(struct rm_res *r, struct rm_ctx *c)
 {
     (void)r;
     if (!CTX_OK(c)) return;
-    if (M.rc->rs.chip==CHIP_CAYMAN && !rm_usable(M.rc)) return;
+    if (M.rc->gart_quarantined || (M.rc->rs.chip==CHIP_CAYMAN && !rm_usable(M.rc))) return;
     struct RChip *rc = M.rc;
     if(rc->accel_mutex) IEXEC->MutexObtain(rc->accel_mutex);
     IEXEC->ObtainSemaphore(&M.sem);
@@ -1000,6 +1164,151 @@ static void rm_publish_atombios(struct RChip *rc)
           (unsigned long)len);
 }
 
+/* Optional, separately versioned Cayman topology query. No register writes,
+ * no new GPU submissions, no new RM v1 methods. Same single-board lifetime
+ * as the existing RM resource. Reject stale or foreign resource identities. */
+static uint32_t topo_query(const void *self, const void *rm, uint32_t version,
+                           struct RMTopology *out, uint32_t bytes)
+{
+    struct RChip *rc=M.rc;
+    struct RMTopology t={0};
+    struct RMTopoDecoded d={0};
+    if (!out || bytes!=sizeof(t) || version!=RM_TOPO_VERSION) return RM_TOPO_BAD_ARG;
+    if (!rc || self!=M.topology || rm!=M.res || !rm_usable(rc)) return RM_TOPO_UNAVAILABLE;
+    IEXEC->ObtainSemaphore(&M.sem);
+    struct RadeonState *rs=&rc->rs;
+    uint32_t status=RM_TOPO_UNAVAILABLE;
+    if (!rm_usable(rc) || rs->chip!=CHIP_CAYMAN || rs->shared || rs->regs_dead ||
+        rs->vram_size_suspect || !rs->cayman_topo_valid || !rs->cayman_tiling_valid ||
+        rc->gart_quarantined) goto done;
+    t.version=RM_TOPO_VERSION; t.size=sizeof(t); t.flags=RM_TOPO_REQUIRED;
+    if (g_rm_vram && M.vram.total) t.flags|=RM_TOPO_F_VRAM_HEAP;
+    t.family=61; t.vendor=rs->vendor; t.device=rs->device; t.revision=rs->revision;
+    t.vram_bytes=rs->vram_size; t.aperture_bytes=rs->vram_aperture; t.rm_vram_bytes=M.vram.total;
+    t.gart_hi=(uint32_t)(rc->gart_start>>32); t.gart_lo=(uint32_t)rc->gart_start;
+    t.gart_bytes=RCHIP_GART_PAGES*4096u; t.rm_gtt_bytes=M.gtt.total*4096u;
+    t.gb_addr_config=rs->cayman_topo_gb; t.mc_arb_ramcfg=rs->cayman_topo_ram;
+    t.tile_config=rs->cayman_tile_config; t.backend_map=rs->cayman_backend_map;
+    for (unsigned i=0;i<2;++i) { t.simd_mask[i]=rs->cayman_topo_simd[i]; t.rb_mask[i]=rs->cayman_topo_rb[i]; }
+    {   /* Linux RADEON_INFO_CLOCK_CRYSTAL_FREQ = rv770_get_xclk() * 10 kHz */
+        uint32 clkpin=rad_rreg32(rs,0x660), ref=rs->clk.ref_khz/10;   /* CG_CLKPIN_CNTL */
+        if (clkpin==0xffffffffu) goto done;
+        t.crystal_khz=(clkpin&(1u<<8)) ? 10000u                      /* MUX_TCLK_TO_XCLK: TCLK */
+                     : ((clkpin&(1u<<9)) ? ref/4u : ref)*10u;        /* XTALIN_DIVIDE */
+    }
+    status=rm_topo_decode(&t,&d);
+    if (status==RM_TOPO_OK && d.active_simds!=rs->cayman_active_simds) status=RM_TOPO_BAD_DATA;
+    if (!rm_usable(rc) || rc->gart_quarantined || !rs->cayman_tiling_valid) status=RM_TOPO_UNAVAILABLE;
+    if (status==RM_TOPO_OK) *out=t;
+done:
+    IEXEC->ReleaseSemaphore(&M.sem);
+    return status;
+}
+static void topo_publish(struct RChip *rc)
+{
+    if (rc->rs.chip!=CHIP_CAYMAN) return;
+    if (!rc->rs.cayman_topo_valid) {
+        DCHIP("rm: Cayman topology resource not added: invalid hardware snapshot");
+        return;
+    }
+    struct ExecIFace *IExec=rc->IExec;
+    struct RMTopoResource *r=IExec->AllocVecTags(sizeof(*r), AVT_Type, MEMF_SHARED,
+                                  AVT_ClearWithValue, 0, TAG_DONE);
+    if (!r) {
+        DCHIP("rm: Cayman topology resource not added: allocation failed");
+        return;
+    }
+    r->node.ln_Type=NT_RESOURCE; r->node.ln_Name=(STRPTR)RM_TOPO_NAME;
+    r->magic=RM_TOPO_MAGIC; r->version=RM_TOPO_VERSION; r->size=sizeof(*r); r->query=topo_query;
+    IExec->Forbid();
+    if (IExec->OpenResource(RM_TOPO_NAME)) {
+        IExec->Permit(); IExec->FreeVec(r);
+        DCHIP("rm: Cayman topology resource not added: name already exists");
+        return;
+    }
+    M.topology=r;
+    IExec->AddResource(r);
+    IExec->Permit();
+    DCHIP("rm: separate Cayman topology resource v1 added");
+    /* Run the same query and decoder as Mesa, without opening a context or
+     * submitting GPU work. Registration alone does not establish validity. */
+    struct RMTopology t={0};
+    struct RMTopoDecoded d={0};
+    uint32_t status=rm_topo_fetch(r,M.res,r->magic,r->version,r->size,
+                                  sizeof(*r),r->query,&t,&d);
+    if (status==RM_TOPO_OK) {
+        DCHIP("rm: Cayman topology query PASS: SIMD %lu RB %lu pipes %lu banks %lu interleave %lu row %lu",
+              (unsigned long)d.active_simds,(unsigned long)d.active_backends,
+              (unsigned long)d.tile_pipes,(unsigned long)d.banks,
+              (unsigned long)d.interleave_bytes,(unsigned long)d.row_bytes);
+    } else {
+        DCHIP("rm: Cayman topology query FAILED: status %lu",(unsigned long)status);
+    }
+}
+
+/* Heap capacities for mesa.library (Linux DRM_RADEON_GEM_INFO equivalent):
+ * mesa.library no longer has to allocate 256 MB to learn the GTT size. No
+ * register access, no GPU work. Reject stale or foreign identities. */
+static uint32_t heaps_query(const void *self, const void *rm, uint32_t version,
+                            struct RMHeapInfo *out, uint32_t bytes)
+{
+    struct RChip *rc=M.rc;
+    struct RMHeapInfo h={0};
+    if (!out || bytes!=sizeof(h) || version!=RM_HEAPS_VERSION) return RM_HEAPS_BAD_ARG;
+    if (!rc || self!=M.heaps || rm!=M.res || !rm_usable(rc)) return RM_HEAPS_UNAVAILABLE;
+    IEXEC->ObtainSemaphore(&M.sem);
+    uint32_t status=RM_HEAPS_UNAVAILABLE;
+    struct RadeonState *rs=&rc->rs;
+    BOOL si=rs->chip>=CHIP_TAHITI && rs->chip<=CHIP_HAINAN;
+    if (!rm_usable(rc) || rs->shared || rs->regs_dead || rs->vram_size_suspect ||
+        rs->vram_size>0xFFFFFFFFull) goto done;
+    h.version=RM_HEAPS_VERSION; h.size=sizeof(h);
+    h.chipset=ctx_chipset(&(struct rm_ctx){ .magic = RM_MAGIC_CTX });
+    h.vram_bytes=(uint32_t)rs->vram_size; h.aperture_bytes=rs->vram_aperture;
+    h.gtt_bytes=M.gtt.total*4096u;
+    h.vram_hidden_bytes=M.vram.total;
+    h.vram_visible_bytes=si ? (rc->mem_size/4u)&~4095u : 0;   /* rchip_mem_rm_alloc budget */
+    h.gart_hi=(uint32_t)(rc->gart_start>>32); h.gart_lo=(uint32_t)rc->gart_start;
+    h.gart_bytes=RCHIP_GART_PAGES*4096u;
+    if (h.gtt_bytes) h.flags|=RM_HEAPS_F_GTT;
+    if (g_rm_vram && h.vram_hidden_bytes) h.flags|=RM_HEAPS_F_VRAM_HIDDEN;
+    if (g_rm_vram && g_rm_vram3 && h.vram_visible_bytes) h.flags|=RM_HEAPS_F_VRAM_VISIBLE;
+    status=rm_heaps_check(&h);
+    if (status==RM_HEAPS_OK) *out=h;
+done:
+    IEXEC->ReleaseSemaphore(&M.sem);
+    return status;
+}
+static void heaps_publish(struct RChip *rc)
+{
+    struct ExecIFace *IExec=rc->IExec;
+    struct RMHeapResource *r=IExec->AllocVecTags(sizeof(*r), AVT_Type, MEMF_SHARED,
+                                  AVT_ClearWithValue, 0, TAG_DONE);
+    if (!r) {
+        DCHIP("rm: heap resource not added: allocation failed");
+        return;
+    }
+    r->node.ln_Type=NT_RESOURCE; r->node.ln_Name=(STRPTR)RM_HEAPS_NAME;
+    r->magic=RM_HEAPS_MAGIC; r->version=RM_HEAPS_VERSION; r->size=sizeof(*r); r->query=heaps_query;
+    IExec->Forbid();
+    if (IExec->OpenResource(RM_HEAPS_NAME)) {
+        IExec->Permit(); IExec->FreeVec(r);
+        DCHIP("rm: heap resource not added: name already exists");
+        return;
+    }
+    M.heaps=r;
+    IExec->AddResource(r);
+    IExec->Permit();
+    struct RMHeapInfo h={0};
+    uint32_t status=rm_heaps_fetch(r,M.res,r->magic,r->version,r->size,sizeof(*r),r->query,&h);
+    if (status==RM_HEAPS_OK)
+        DCHIP("rm: heap resource v1 added: GTT %lu MB, VRAM hidden %lu MB, visible %lu MB, flags %lu",
+              (unsigned long)(h.gtt_bytes>>20),(unsigned long)(h.vram_hidden_bytes>>20),
+              (unsigned long)(h.vram_visible_bytes>>20),(unsigned long)h.flags);
+    else
+        DCHIP("rm: heap resource v1 added, query FAILED: status %lu",(unsigned long)status);
+}
+
 /* ---- setup -------------------------------------------------------------- */
 void rchip_rm_init(struct RChip *rc)
 {
@@ -1058,11 +1367,17 @@ void rchip_rm_init(struct RChip *rc)
     M.res = r;
     IExec->AddResource(r);
     rc->rm = r;
+    topo_publish(rc);
+    if(rc->rs.chip>=CHIP_TAHITI && rc->rs.chip<=CHIP_HAINAN) {
+        DCHIP("rm: heap 3 visible VRAM via shared P96 allocator, dynamic limit %lu MB", (unsigned long)(rc->mem_size>>22));
+        DCHIP("rm: 0.65 cache/IB update: verified BAR page attributes, four-slot IB reuse guard");
+    }
     DCHIP("rm: RadeonHD_RM.resource added (API v1 for mesa.library): GTT heap %lu MB, "
           "VRAM heap %lu MB behind the CPU aperture, chipset %lu",
           (unsigned long)(M.gtt.total >> 8),
           (unsigned long)(M.vram.total >> 20),
           (unsigned long)ctx_chipset(&(struct rm_ctx){ .magic = RM_MAGIC_CTX }));
+    heaps_publish(rc);
 }
 
 /* layout checks (mesa.library reads these offsets) */

@@ -197,7 +197,7 @@ device+148, word 6 = ctx, word 7 = the flags given (3 or 12).
 (resource and context layout as above, compile-time offset checks in the
 file). Heaps: 4 = VRAM behind the CPU aperture (first-fit, GPU only),
 2 = GTT (locked main memory, GART pages 8448..16383 -- 0.56: 8448..262143, 991 MB, persistent mapping),
-1 = main memory; heap 3 is not offered. The heap order per flags is
+1 = main memory; heap 3 was not offered through 0.64. Since 0.65 SI offers a bounded CPU-visible VRAM heap sharing the P96 allocator (see 0.65-firmware-gart.md); NI retains the old allocation policy. The heap order per flags is
 RadeonHD.chip 3.7's. Client IBs go through radeon.chip's ring with a full
 barrier before and the 2D state re-emitted after them (INDIRECT_BUFFER opcode
 0x32 as Linux radeon and RadeonHD.chip on SI; 0.52 used 0x3F, which the SI
@@ -227,3 +227,20 @@ GetIB, a submitted IB with WRITE_DATA into a GTT buffer read back by the
 CPU, FreeIB, idle, FreeBuffer), under both drivers.
 One run under RadeonHD.chip 3.7 gives the complete map
 "context offset → RadeonHD function", which is the template for radeon.chip.
+
+## Separate Cayman topology resource v1 (integrated in 0.64)
+
+`radeon.cayman.topology.resource` is the project-specific companion API
+required by Mesa r600, not an extension of the original RadeonHD RM vector
+table. The exact client headers are `include/rchip/rm_topology{,_native}.h`.
+The 32-byte PPC32 resource has a query pointer at +28 and returns a
+96-byte native-endian payload. The driver captures the per-SE masks and
+validated geometry at Cayman initialization; query verifies the RM
+identity, state, GART and capacity constraints before copying the payload.
+No synthetic default topology or register writes in the query.
+
+After a cold reboot, check `rm: separate Cayman topology resource v1 added`
+and `rm: Cayman topology query PASS`. The latter runs the same decoder as
+Mesa without opening a GPU context. A failed query prints its status.
+The existing RM resource and version are unchanged; SI/CIK do not publish
+the Cayman resource. Mesa 0.57 does not need rebuilding for this change.

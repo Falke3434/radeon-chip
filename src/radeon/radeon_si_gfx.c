@@ -35,10 +35,13 @@
  * The microcode files are linux-firmware's radeon/<chip>_{pfp,me,ce}.bin
  * (and, 0.60, <chip>[_k]_smc.bin for the DPM code),
  * unmodified, in firmware/radeon/ (AMD licence: LICENSE.radeon there);
- * .incbin puts them into the binary as they are.
+ * .incbin embeds losslessly compressed images; the original byte stream
+ * (including all headers) is restored before the existing loaders run.
  */
 
 #include "radeon/radeon_hw.h"
+#include "radeon/radeon_fw_inflate.h"
+#include "radeon/radeon_fw_packed.h"
 #include <stdbool.h>
 
 /* Linux helpers used by the code taken over */
@@ -1158,12 +1161,12 @@ static void si_quiesce(struct radeon_device *rdev)
 #define FW(chip, part) \
     ".globl radeon_fw_" #chip "_" #part "\n" \
     "radeon_fw_" #chip "_" #part ":\n" \
-    ".incbin \"firmware/radeon/" #chip "_" #part ".bin\"\n" \
+    ".incbin \"firmware/packed/" #chip "_" #part ".deflate\"\n" \
     ".globl radeon_fw_" #chip "_" #part "_end\n" \
     "radeon_fw_" #chip "_" #part "_end:\n" \
     ".balign 4\n"
 /* Share only byte-identical firmware images. Keep every public
- * start/end symbol; all chip-specific consumers see the original bytes. */
+ * compressed start/end symbol; consumers receive only verified raw bytes. */
 #define FW_ALIAS(chip, part, original) \
     ".globl radeon_fw_" #chip "_" #part "\n" \
     ".set radeon_fw_" #chip "_" #part ",radeon_fw_" #original "_" #part "\n" \
@@ -1209,14 +1212,42 @@ FWDECL(tahiti, rlc) FWDECL(pitcairn, rlc) FWDECL(verde, rlc) FWDECL(oland, rlc) 
 
 #endif
 struct fw_blob { const uint8 *data, *end; };
-#define FWB(chip, part) { radeon_fw_##chip##_##part, radeon_fw_##chip##_##part##_end }
+struct fw_pack { const uint8 *data, *end; uint32 size, crc; };
+#define FWB(chip, part) { radeon_fw_##chip##_##part, radeon_fw_##chip##_##part##_end, FW_SIZE_##chip##_##part, FW_CRC_##chip##_##part }
+#if RAD_BUILD_NI || RAD_BUILD_SI
+/* The Linux DPM and CP-restart paths retain pointers. Keep only the
+ * images actually used in this boot; aliases share a decoded allocation.
+ * Firmware loading is serialised by the existing board-init/engine locks.
+ * Never release old Exec pointers at FAST reboot. */
+static struct { const uint8 *key; struct fw_blob raw; } fw_cache[41];
+static struct fw_blob fw_unpack(struct fw_pack p)
+{
+    unsigned i;
+    for (i=0;i<ARRAY_SIZE(fw_cache);i++) {
+        if (fw_cache[i].key==p.data) return fw_cache[i].raw;
+        if (!fw_cache[i].key) break;
+    }
+    if (i<ARRAY_SIZE(fw_cache) && p.size && p.size<=0x100000u) {
+        uint8 *raw=radeon_kzalloc(p.size);
+        if (raw && radeon_fw_inflate(p.data,(size_t)(p.end-p.data),raw,p.size,p.crc)) {
+            fw_cache[i].raw=(struct fw_blob){raw,raw+p.size};
+            fw_cache[i].key=p.data;
+            return fw_cache[i].raw;
+        }
+        radeon_kfree(raw);
+    }
+    DRAD("firmware: decompression/allocation failed (%lu bytes)",(unsigned long)p.size);
+    return (struct fw_blob){NULL,NULL};
+}
+#define FW_LOAD(chip, part) fw_unpack((struct fw_pack)FWB(chip, part))
+#endif
 
 /* 0.60: a microcode file by its linux-firmware name ("pitcairn_smc",
  * "pitcairn_mc", ...) for the DPM code (radeon_si_dpm_glue.c), which
  * picks the file the way Linux si_init_microcode() does */
 const uint8 *radeon_si_fw_blob(const char *name, uint32 *size)
 {
-    static const struct { const char *name; struct fw_blob b; } tab[] = {
+    static const struct { const char *name; struct fw_pack b; } tab[] = {
 #if RAD_BUILD_NI
         { "CAYMAN_mc", FWB(CAYMAN, mc) },
         { "CAYMAN_me", FWB(CAYMAN, me) },
@@ -1237,14 +1268,19 @@ const uint8 *radeon_si_fw_blob(const char *name, uint32 *size)
         { "verde_rlc",    FWB(verde, rlc) },    { "oland_rlc",     FWB(oland, rlc) },
         { "hainan_rlc",   FWB(hainan, rlc) },
 #endif
-        { NULL, { NULL, NULL } },
+        { NULL, { NULL, NULL, 0, 0 } },
     };
     for (uint32 i = 0; tab[i].name; i++) {
         const char *a = tab[i].name, *b = name;
         while (*a && *a == *b) { a++; b++; }
         if (!*a && !*b) {
-            *size = (uint32)(tab[i].b.end - tab[i].b.data);
-            return tab[i].b.data;
+#if RAD_BUILD_NI || RAD_BUILD_SI
+            struct fw_blob b=fw_unpack(tab[i].b);
+            *size=b.data ? (uint32)(b.end-b.data) : 0;
+            return b.data;
+#else
+            break;
+#endif
         }
     }
     *size = 0;
@@ -1386,7 +1422,7 @@ static uint32 le32(const uint8 *p)
 static const uint8 *fw_payload(const struct fw_blob *b, uint32 dwords, const char *name,
                                uint32 *version)
 {
-    uint32 len = (uint32)(b->end - b->data);
+    uint32 len = b->data ? (uint32)(b->end - b->data) : 0;
     if (len < 44) goto bad;
     uint32 size = le32(b->data + 0), hdr = le32(b->data + 4);
     uint16 major = (uint16)(b->data[8] | (b->data[9] << 8));
@@ -1423,11 +1459,11 @@ int radeon_si_mc_load_microcode(struct RadeonState *rs)
 {
     struct fw_blob b;
     switch (rs->chip) {
-    case CHIP_TAHITI:   b = (struct fw_blob)FWB(tahiti, mc);   break;
-    case CHIP_PITCAIRN: b = (struct fw_blob)FWB(pitcairn, mc); break;
-    case CHIP_VERDE:    b = (struct fw_blob)FWB(verde, mc);    break;
-    case CHIP_OLAND:    b = (struct fw_blob)FWB(oland, mc);    break;
-    case CHIP_HAINAN:   b = (struct fw_blob)FWB(hainan, mc);   break;
+    case CHIP_TAHITI:   b = FW_LOAD(tahiti, mc);   break;
+    case CHIP_PITCAIRN: b = FW_LOAD(pitcairn, mc); break;
+    case CHIP_VERDE:    b = FW_LOAD(verde, mc);    break;
+    case CHIP_OLAND:    b = FW_LOAD(oland, mc);    break;
+    case CHIP_HAINAN:   b = FW_LOAD(hainan, mc);   break;
     default:            return -1;
     }
     uint32 cntl = rad_rreg32(rs, MC_SEQ_SUP_CNTL_R);
@@ -1438,7 +1474,7 @@ int radeon_si_mc_load_microcode(struct RadeonState *rs)
              (unsigned long)cntl);
         return 0;
     }
-    uint32 len = (uint32)(b.end - b.data);
+    uint32 len = b.data ? (uint32)(b.end - b.data) : 0;
     if (len < 40) goto bad;
     uint32 size = le32(b.data + 0), hdr = le32(b.data + 4);
     uint16 major = (uint16)(b.data[8] | (b.data[9] << 8));
@@ -1551,6 +1587,7 @@ static struct {
     uint32           unfenced;      /* draws without a fence behind them */
     uint32           done_seq;      /* newest fence seen */
     bool             need_barrier;  /* CPU/DMA changed memory: invalidate before the next draw */
+    bool             client_state;  /* restore the native 2D context at the next native draw */
     bool             last_reader;   /* the last draw read card memory in its shader */
     bool             dirty_writes;  /* draws since the last barrier */
     /* card memory written / read by the draws since the last barrier
@@ -1786,15 +1823,16 @@ BOOL radeon_si_gfx_init(struct RadeonState *rs, volatile uint32 *ring_cpu,
 
     R.ready = FALSE;
     switch (rs->chip) {
-    case CHIP_TAHITI:   fw[0] = (struct fw_blob)FWB(tahiti, pfp);   fw[1] = (struct fw_blob)FWB(tahiti, me);   fw[2] = (struct fw_blob)FWB(tahiti, ce);   break;
-    case CHIP_PITCAIRN: fw[0] = (struct fw_blob)FWB(pitcairn, pfp); fw[1] = (struct fw_blob)FWB(pitcairn, me); fw[2] = (struct fw_blob)FWB(pitcairn, ce); break;
-    case CHIP_VERDE:    fw[0] = (struct fw_blob)FWB(verde, pfp);    fw[1] = (struct fw_blob)FWB(verde, me);    fw[2] = (struct fw_blob)FWB(verde, ce);    break;
-    case CHIP_OLAND:    fw[0] = (struct fw_blob)FWB(oland, pfp);    fw[1] = (struct fw_blob)FWB(oland, me);    fw[2] = (struct fw_blob)FWB(oland, ce);    break;
-    case CHIP_HAINAN:   fw[0] = (struct fw_blob)FWB(hainan, pfp);   fw[1] = (struct fw_blob)FWB(hainan, me);   fw[2] = (struct fw_blob)FWB(hainan, ce);   break;
+    case CHIP_TAHITI:   fw[0] = FW_LOAD(tahiti, pfp);   fw[1] = FW_LOAD(tahiti, me);   fw[2] = FW_LOAD(tahiti, ce);   break;
+    case CHIP_PITCAIRN: fw[0] = FW_LOAD(pitcairn, pfp); fw[1] = FW_LOAD(pitcairn, me); fw[2] = FW_LOAD(pitcairn, ce); break;
+    case CHIP_VERDE:    fw[0] = FW_LOAD(verde, pfp);    fw[1] = FW_LOAD(verde, me);    fw[2] = FW_LOAD(verde, ce);    break;
+    case CHIP_OLAND:    fw[0] = FW_LOAD(oland, pfp);    fw[1] = FW_LOAD(oland, me);    fw[2] = FW_LOAD(oland, ce);    break;
+    case CHIP_HAINAN:   fw[0] = FW_LOAD(hainan, pfp);   fw[1] = FW_LOAD(hainan, me);   fw[2] = FW_LOAD(hainan, ce);   break;
     default:
         DRAD("gfx: graphics engine start is implemented for Southern Islands only");
         return FALSE;
     }
+    if (!fw[0].data || !fw[1].data || !fw[2].data) return FALSE;
     if (!ring_cpu || ring_bytes < 4096 || (ring_bytes & (ring_bytes - 1)) || (ring_gpu & 0xFF)) {
         DRAD("gfx: no usable ring buffer");
         return FALSE;
@@ -4110,7 +4148,11 @@ void radeon_si_gfx_forget(void)
 {
     __builtin_memset(&R, 0, sizeof(R));
     __builtin_memset(&g_si, 0, sizeof(g_si));
+#if RAD_BUILD_NI || RAD_BUILD_SI
+    __builtin_memset(fw_cache, 0, sizeof(fw_cache));
+#endif
 #if RAD_BUILD_SI
+    __builtin_memset(g_fw, 0, sizeof(g_fw));
     g_pre_cp = NULL;
     g_pre_cp_ctx = NULL;
     g_rptr_wb_gpu = 0;
@@ -4685,6 +4727,7 @@ BOOL radeon_si_gfx_2d_restart(struct RadeonState *rs)
     if (RREG32(0x90E0) != 0xFFFFFFFF)
         WREG32(0x90E0, 0xFFFFFFFF);         /* SPI_STATIC_THREAD_MGMT_1, as in 2d_init */
     emit_2d_state(rdev);
+    R.client_state = false;
     R.hung = false;
     R.draw = true;
     emit_fence();
@@ -5346,8 +5389,11 @@ static bool wait_seq(struct radeon_device *rdev, u32 seq, const char *what)
         }
         u32 f = bswap32(*R.fence_cpu);
         if ((int32)(f - seq) >= 0) {
-            if ((int32)(f - R.done_seq) > 0)
+            if ((int32)(f - R.done_seq) > 0) {
+                /* A RAM fence also completes CPU-visible VRAM writes. */
+                if (R.fence_ram) { WREG32(HDP_DEBUG0_REG,1); (void)RREG32(HDP_DEBUG0_REG); }
                 R.done_seq = f;
+            }
             R.st.t_wait += radeon_ticks() - tt;
             return true;
         }
@@ -5425,20 +5471,20 @@ static void flush_now(struct radeon_device *rdev)
  * the draw before read memory (this one may overwrite it), or the CPU or
  * the DMA engine touched memory.  Two fills in a row need none.  Mesa's
  * GFX6 cache flush does the same where it is needed. */
-static bool ring_room(struct radeon_device *rdev)
+static bool ring_room_n(struct radeon_device *rdev, u32 need)
 {
     unsigned long tj = 0;
     u32 last_rptr = 0;
     for (;;) {
         u32 used = ((R.wptr & (R.dw - 1)) - R.rptr_seen) & (R.dw - 1);
-        if (used + 512 < R.dw) {
+        if (used + need < R.dw) {
             R.st.rptr_cached++;
             return true;
         }
         R.rptr_seen = RREG32(CP_RB0_RPTR);
         R.st.rptr_reads++;
         used = ((R.wptr & (R.dw - 1)) - R.rptr_seen) & (R.dw - 1);
-        if (used + 512 < R.dw)
+        if (used + need < R.dw)
             return true;
         if (R.pending || R.unfenced) {          /* the engine must have it all */
             flush_now(rdev);
@@ -5464,6 +5510,12 @@ static bool ring_room(struct radeon_device *rdev)
     }
 }
 
+/* Every native operation keeps 512 dwords free behind it (unchanged). */
+static bool ring_room(struct radeon_device *rdev)
+{
+    return ring_room_n(rdev, 512);
+}
+
 static bool hits(const uint64 *lo, const uint64 *hi, u32 n, uint64 a, uint64 b)
 {
     for (u32 i = 0; i < n; i++)
@@ -5474,13 +5526,38 @@ static bool hits(const uint64 *lo, const uint64 *hi, u32 n, uint64 a, uint64 b)
 
 /* rlo/rhi: card memory the draw reads in its shader (rlo == rhi: none),
  * wlo/whi: what it writes.  ~0 as rhi: "anything". */
-static bool begin_op_x(struct radeon_device *rdev, uint64 rlo, uint64 rhi, uint64 wlo, uint64 whi,
-                       bool cs)
+/* Upper bound of restore_client_state(): emit_2d_state() plus the six
+ * reset packets; checked at run time (R.st.restore_max_dw). */
+#define RESTORE_RESERVE_DW 256u
+static void restore_client_state(struct radeon_device *rdev)
+{
+    u32 w0 = R.wptr;
+    emit_2d_state(rdev);
+    set_ctx(0xA2E5, 2); ring_write(0); ring_write(0);
+    set_ctx(0xA2AE, 1); ring_write(0);
+    set_ctx(0xA2A1, 1); ring_write(0);
+    set_ctx(0xA2DC, 1); ring_write(0);
+    set_ctx(0xA201, 1); ring_write(0);
+    set_ctx(0xA208, 1); ring_write(0);
+    R.cb_ok = false;
+    R.ps_code = 0;
+    R.client_state = false;
+    u32 n = R.wptr - w0;
+    R.st.restores++;
+    if (n > R.st.restore_max_dw) R.st.restore_max_dw = n;
+    if (n > RESTORE_RESERVE_DW && !R.st.restore_overrun++)
+        DRAD("gfx: 2D state restore used %lu dwords, more than the %u reserved",
+             (unsigned long)n, RESTORE_RESERVE_DW);
+}
+static bool begin_op_common(struct radeon_device *rdev, uint64 rlo, uint64 rhi, uint64 wlo, uint64 whi,
+                            bool cs, bool client)
 {
     uint64 t0 = radeon_ticks();
     if (!R.draw)
         return false;
-    if (!ring_room(rdev))
+    /* A deferred restore comes in front of this operation: keep room for
+     * both, so the operation still has its usual 512-dword reserve. */
+    if (!ring_room_n(rdev, 512u + ((!client && R.client_state) ? RESTORE_RESERVE_DW : 0u)))
         return false;
     bool reads = rlo < rhi;
     if (!R.async || R.need_barrier ||
@@ -5513,6 +5590,11 @@ static bool begin_op_x(struct radeon_device *rdev, uint64 rlo, uint64 rhi, uint6
     } else {
         R.st.barrier_skip++;
     }
+    /* Linux model: whoever draws next sets its complete state.  The
+     * restore comes after the full cross-owner barrier above, before the
+     * first native draw; ring room for it was reserved above. */
+    if (!client && R.client_state)
+        restore_client_state(rdev);
     if (reads) {
         R.rd_lo[R.n_rd] = rlo; R.rd_hi[R.n_rd] = rhi; R.n_rd++;
     }
@@ -5528,6 +5610,11 @@ static bool begin_op_x(struct radeon_device *rdev, uint64 rlo, uint64 rhi, uint6
     return true;
 }
 
+static bool begin_op_x(struct radeon_device *rdev, uint64 rlo, uint64 rhi, uint64 wlo, uint64 whi,
+                       bool cs)
+{
+    return begin_op_common(rdev, rlo, rhi, wlo, whi, cs, false);
+}
 static bool begin_op_r(struct radeon_device *rdev, uint64 rlo, uint64 rhi, uint64 wlo, uint64 whi)
 {
     return begin_op_x(rdev, rlo, rhi, wlo, whi, false);
@@ -5584,22 +5671,22 @@ static BOOL sync_all(struct radeon_device *rdev)
  * The client's IB runs on the same ring as the 2D drawing.  Before it: a
  * full barrier (the client may read what 2D drew); the IB itself
  * (INDIRECT_BUFFER, swap bit 2: the client writes its commands in CPU byte
- * order, as for RadeonHD.chip); after it: the 2D context state again (the
- * client sets every context register it likes), every cached 2D state
- * dropped, the next 2D operation with a full barrier, and a fence. */
+ * order, as for RadeonHD.chip); after it: invalidate the cached 2D state,
+ * keep the full barrier and fence, and restore the context on the next
+ * actual native 2D operation. Consecutive client IBs do not restore 2D. */
 /* 0.53: 0x32, as Linux radeon (sid.h) and RadeonHD.chip on SI; 0.52 had
  * 0x3F (the CIK opcode): the SI microcode skipped the packet, the fence
  * behind it passed, the client's commands never ran (probe stage 0:
  * "NOTHING WRITTEN") */
 #define PACKET3_INDIRECT_BUFFER_SI 0x32
 
-BOOL radeon_si_gfx_client_ib(struct RadeonState *rs, uint64 ib_gpu, uint32 ndw, uint32 *seq)
+BOOL radeon_si_gfx_client_ib_mode(struct RadeonState *rs, uint64 ib_gpu, uint32 ndw, uint32 *seq, BOOL defer_2d)
 {
     struct radeon_device *rdev = &g_si;
     if (!R.draw || rdev->rs != rs || !ndw || ndw > 0xFFFFF || (ib_gpu & 3))
         return FALSE;
     R.need_barrier = true;
-    if (!begin_op(rdev, true))
+    if (!begin_op_common(rdev, 0, ~0ULL, 0, ~0ULL, false, defer_2d))
         return FALSE;
     ring_write(PACKET3(PACKET3_INDIRECT_BUFFER_SI, 2));
     ring_write(((u32)ib_gpu & 0xFFFFFFFC) | 2);
@@ -5609,16 +5696,19 @@ BOOL radeon_si_gfx_client_ib(struct RadeonState *rs, uint64 ib_gpu, uint32 ndw, 
     R.cs_since_barrier = true;
     R.cb_ok = false;
     R.ps_code = 0;
-    emit_2d_state(rdev);
-    /* context registers the 2D state takes as reset-default but a 3D
-     * client sets: stream-out, vertex counting, alpha-to-mask, EQAA,
-     * NaN/Inf handling, primitive IDs -- back to 0 */
-    set_ctx(0xA2E5, 2);  ring_write(0); ring_write(0);     /* VGT_STRMOUT_CONFIG, _BUFFER_CONFIG */
-    set_ctx(0xA2AE, 1);  ring_write(0);                    /* VGT_VTX_CNT_EN */
-    set_ctx(0xA2A1, 1);  ring_write(0);                    /* VGT_PRIMITIVEID_EN */
-    set_ctx(0xA2DC, 1);  ring_write(0);                    /* DB_ALPHA_TO_MASK */
-    set_ctx(0xA201, 1);  ring_write(0);                    /* DB_EQAA */
-    set_ctx(0xA208, 1);  ring_write(0);                    /* PA_CL_NANINF_CNTL */
+    /* Consecutive client IBs set their own graphics state. Defer the
+     * native restore until an actual 2D draw instead of resetting after
+     * every external command buffer. Keep all original reset registers. */
+    R.client_state = true;
+    if (!defer_2d)
+        restore_client_state(rdev);
+    else {
+        /* The original restore programmed the coherency register before
+         * the fence. Preserve it even when the graphics state is deferred. */
+        ring_write(PACKET3(PACKET3_SET_CONFIG_REG, 1));
+        ring_write((CP_COHER_CNTL2 - PACKET3_SET_CONFIG_REG_START) >> 2);
+        ring_write(0);
+    }
     R.need_barrier = true;
     R.st.client_ibs++;
     R.unfenced++;
@@ -5626,6 +5716,11 @@ BOOL radeon_si_gfx_client_ib(struct RadeonState *rs, uint64 ib_gpu, uint32 ndw, 
     flush_now(rdev);
     *seq = R.seq;
     return TRUE;
+}
+
+BOOL radeon_si_gfx_client_ib(struct RadeonState *rs, uint64 ib_gpu, uint32 ndw, uint32 *seq)
+{
+    return radeon_si_gfx_client_ib_mode(rs,ib_gpu,ndw,seq,FALSE);
 }
 
 /* has fence seq been reached? (no waiting) */
@@ -5643,8 +5738,10 @@ BOOL radeon_si_gfx_seq_done(struct RadeonState *rs, uint32 seq)
         (void)RREG32(HDP_DEBUG0_REG);
     }
     u32 f = bswap32(*R.fence_cpu);
-    if ((int32)(f - R.done_seq) > 0)
+    if ((int32)(f - R.done_seq) > 0) {
+        if (R.fence_ram) { WREG32(HDP_DEBUG0_REG,1); (void)RREG32(HDP_DEBUG0_REG); }
         R.done_seq = f;
+    }
     return (int32)(f - seq) >= 0;
 }
 
@@ -7289,6 +7386,7 @@ BOOL radeon_si_gfx_2d_init(struct RadeonState *rs, volatile uint8 *sh_cpu, uint6
     }
 
     emit_2d_state(rdev);
+    R.client_state = false;
     R.draw = true;
     if (!draw_selftest(rdev, test_cpu, test_gpu)) {
         R.draw = false;
@@ -7315,6 +7413,9 @@ BOOL radeon_si_gfx_2d_restart(struct RadeonState *rs)
 { return FALSE; }
 
 BOOL radeon_si_gfx_client_ib(struct RadeonState *rs, uint64 ib_gpu, uint32 ndw, uint32 *seq)
+{ return FALSE; }
+
+BOOL radeon_si_gfx_client_ib_mode(struct RadeonState *rs, uint64 ib_gpu, uint32 ndw, uint32 *seq, BOOL defer_2d)
 { return FALSE; }
 
 BOOL radeon_si_gfx_seq_done(struct RadeonState *rs, uint32 seq)

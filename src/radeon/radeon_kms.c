@@ -69,6 +69,7 @@ int radeon_kms_dig_encoder(void) { return -1; }
 #include "radeon/radeon_kpi.h"
 #include "radeon/radeon_dce5_audio.h"
 #include "radeon/radeon_dce5_route.h"
+#include "radeon/radeon_si_audio.h"
 #include "radeon.h"             /* shim: struct radeon_device */
 #include "atom.h"
 
@@ -1271,6 +1272,10 @@ static BOOL audio_dce5(void)
 {
     return FAM==CHIP_CAYMAN || FAM==CHIP_BARTS || FAM==CHIP_TURKS || FAM==CHIP_CAICOS;
 }
+static BOOL audio_si(void)
+{
+    return radeon_family_of_chip(FAM) == RADEON_FAMILY_SI;
+}
 static BOOL hdmi_audio_dce(void)
 {
     return !K.rs->shared && (IS_DCE6 || audio_dce5());
@@ -2030,7 +2035,7 @@ static void az_wreg(int pin, uint32 reg, uint32 v)
 /* dce6_audio_enable() */
 static void audio_enable(int pin, BOOL on)
 {
-    if (pin < 0 || !hdmi_audio_dce())
+    if (pin < 0 || !hdmi_audio_dce() || pin >= audio_num_pins())
         return;
     if (audio_dce5()) {
         /* Linux dce4_audio_enable: preserve jack/unsolicited bits;
@@ -2298,9 +2303,11 @@ static void audio_init(void)
 static int audio_get_pin(void)
 {
     if (audio_dce5()) return 0; /* r600_audio_get_pin */
-    for (int p = 0; p < audio_num_pins(); p++)
-        if (((az_rreg(p, AZ_CONFIGURATION_DEFAULT) >> 30) & 3) != 1)
+    for (int p = 0; p < audio_num_pins(); p++) {
+        uint32 cfg = az_rreg(p, AZ_CONFIGURATION_DEFAULT);
+        if (audio_si() ? si_azalia_connected(cfg) : ((cfg >> 30) & 3) != 1)
             return p;
+    }
     DRAD("kms: HDMI audio: no connected audio pins found");
     return -1;
 }
@@ -2319,12 +2326,21 @@ static void audio_detect(void)
     /* DCE5 HDMI only; leave native DP and DVI audio disabled. */
     if (audio_dce5() && get_encoder_mode()!=ATOM_ENCODER_MODE_HDMI)
         K.has_audio=FALSE;
+    if (audio_si() && K.has_audio) {
+        int em = get_encoder_mode();
+        if (em != ATOM_ENCODER_MODE_HDMI && !ENCODER_MODE_IS_DP(em)) K.has_audio = FALSE;
+    }
     if (K.has_audio) {
         int em = get_encoder_mode();
         if (K.audio_pin < 0)
             K.audio_pin = audio_get_pin();
-        audio_enable(K.audio_pin, TRUE);
-        DRAD("kms: audio: monitor with audio, AZ pin %d on%s", K.audio_pin,
+        if (audio_si()) {
+            if (K.audio_pin < 0) { K.has_audio = FALSE; return; }
+            audio_enable(K.audio_pin, FALSE);
+            DRAD("kms: SI audio: selected AZ pin %d, activation deferred until mode commit", K.audio_pin);
+        } else audio_enable(K.audio_pin, TRUE);
+        DRAD("kms: audio: monitor with audio, AZ pin %d %s%s", K.audio_pin,
+             audio_si() ? "prepared" : "on",
              em == ATOM_ENCODER_MODE_HDMI ? " (HDMI)" :
              ENCODER_MODE_IS_DP(em) ? " (DisplayPort)" :
              " (DVI mode: no HDMI VSDB, so no audio data is sent)");
@@ -2468,7 +2484,9 @@ static void audio_hdmi_mode_set(const struct radeon_mode *m)
             WREG32(DCCG_AUDIO_DTO0_CNTL,
                    radeon_dce5_dto_control(RREG32(DCCG_AUDIO_DTO0_CNTL),ratio));
         }
-        WREG32(DCCG_AUDIO_DTO_SOURCE, (uint32)K.crtc_id & 7);
+        WREG32(DCCG_AUDIO_DTO_SOURCE, audio_si() ?
+               si_azalia_dto_source(RREG32(DCCG_AUDIO_DTO_SOURCE), (unsigned)K.crtc_id, FALSE) :
+               (uint32)K.crtc_id & 7);
         WREG32(DCCG_AUDIO_DTO0_PHASE, phase);
         WREG32(DCCG_AUDIO_DTO0_MODULE, m->clock);
 
@@ -2494,7 +2512,7 @@ static void audio_hdmi_mode_set(const struct radeon_mode *m)
 
         audio_set_audio_packet(o);
         audio_select_pin(o);
-        if (audio_dce5()) {
+        if (audio_dce5() || audio_si()) {
             BOOL clocks_ok=RREG32(DCCG_AUDIO_DTO0_PHASE)==phase &&
                 RREG32(DCCG_AUDIO_DTO0_MODULE)==m->clock &&
                 (RREG32(DCCG_AUDIO_DTO_SOURCE)&0x17u)==((uint32)K.crtc_id&7u);
@@ -2504,8 +2522,8 @@ static void audio_hdmi_mode_set(const struct radeon_mode *m)
                 (RREG32(HDMI_ACR_32_1+o)&0xfffffu)==(uint32)a.n32 &&
                 (RREG32(HDMI_ACR_44_1+o)&0xfffffu)==(uint32)a.n44 &&
                 (RREG32(HDMI_ACR_48_1+o)&0xfffffu)==(uint32)a.n48;
-            DRAD("kms: DCE5 DTO readback %s, ACR N/CTS readback %s (registers only)",
-                 clocks_ok?"PASS":"FAIL",acr_ok?"PASS":"FAIL");
+            DRAD("kms: %s DTO readback %s, ACR N/CTS readback %s (registers only)",
+                 audio_si()?"DCE6":"DCE5",clocks_ok?"PASS":"FAIL",acr_ok?"PASS":"FAIL");
         }
 
         DRAD("kms: HDMI audio: DIG%d, AZ pin %d, audio clock %lu/%lu, ACR N/CTS 32k %d/%d, "
@@ -2543,7 +2561,9 @@ static void audio_dp_mode_set(const struct radeon_mode *m)
     audio_write_pin(TRUE);
 
     /* dce6_dp_audio_set_dto(): DTO1 */
-    WREG32(DCCG_AUDIO_DTO_SOURCE, DCCG_AUDIO_DTO_SEL | ((uint32)K.crtc_id & 7));
+    WREG32(DCCG_AUDIO_DTO_SOURCE, audio_si() ?
+           si_azalia_dto_source(RREG32(DCCG_AUDIO_DTO_SOURCE), (unsigned)K.crtc_id, TRUE) :
+           DCCG_AUDIO_DTO_SEL | ((uint32)K.crtc_id & 7));
     if (IS_DCE8) {
         uint32 div = audio_decode_dfs_div((RREG32(DENTIST_DISPCLK_CNTL) >> 24) & 0x7f);
         if (div)
@@ -2629,10 +2649,28 @@ static void audio_dpms(BOOL on)
  * Encoder dpms / prepare / mode_set / commit
  * --------------------------------------------------------------------- */
 /* radeon_atom_encoder_dpms_dig() for DCE4+ (DCE5+ incl. panel mode) */
+/* DIG backends whose enable bit cayman_single_output() cleared (stale
+ * firmware output). The ATOM encoder/transmitter tables do not set it
+ * again, so a later switch to that output (RadeonInfo manual selection,
+ * HPD) restores the saved value before the encoder is enabled. */
+static uint32 g_dig_be_off[6];
+static uint8 g_dig_be_off_mask;
+static void dig_be_restore(int dig)
+{
+    if (dig < 0 || dig >= 6 || !(g_dig_be_off_mask & (1u << dig))) return;
+    uint32 o = radeon_dce5_dig_offset((unsigned)dig);
+    WREG32(0x7144 + o, g_dig_be_off[dig]);
+    uint32 rb = RREG32(0x7144 + o);
+    g_dig_be_off_mask &= (uint8)~(1u << dig);
+    DRAD("kms: DIG%d backend enable restored for this output %s (%08lx)", dig,
+         rb != 0xffffffffu && (rb & 1u) ? "PASS" : "FAIL", (unsigned long)rb);
+}
+
 static void encoder_dpms_dig(BOOL on)
 {
     BOOL dp = ENCODER_MODE_IS_DP(get_encoder_mode());
     if (on) {
+        dig_be_restore(cur_enc()->dig_encoder);
         if (IS_DCE5) {
             dig_encoder_setup(ATOM_ENCODER_CMD_SETUP, 0);
             dig_encoder_setup(ATOM_ENCODER_CMD_SETUP_PANEL_MODE, K.panel_mode);
@@ -2657,10 +2695,27 @@ static void encoder_dpms_dig(BOOL on)
 static void encoder_dpms(BOOL on)
 {
     struct kms_encoder *e = cur_enc();
-    /* 0.62: radeon_audio_dpms() first (HDMI or DP encoder mode) */
-    if (enc_is_dig(e))
+    /* DCE6: disable endpoint before changing the link, enable only after
+     * ATOM transmitter + DTO/AFMT programming and packet enable.  DCE5/8
+     * keep their existing sequence. */
+    if (enc_is_dig(e) && audio_si()) {
+        if (!on) { audio_enable(K.audio_pin, FALSE); audio_dpms(FALSE); }
+        encoder_dpms_dig(on);
+        if (on && !g_atom_failed) {
+            audio_dpms(TRUE);
+            int em = get_encoder_mode();
+            if (K.has_audio && K.audio_pin >= 0 &&
+                (em == ATOM_ENCODER_MODE_HDMI || ENCODER_MODE_IS_DP(em))) {
+                audio_enable(K.audio_pin, TRUE);
+                uint32 hp = az_rreg(K.audio_pin, AZ_HOT_PLUG_CONTROL);
+                BOOL ok = hp != 0xffffffffu && (hp & AZ_AUDIO_ENABLED);
+                DRAD("kms: SI AZ pin %d enable readback %08lx %s", K.audio_pin,
+                     (unsigned long)hp, ok ? "PASS" : "FAIL");
+                if (!ok) { audio_enable(K.audio_pin, FALSE); audio_dpms(FALSE); }
+            }
+        } else if (on) { audio_enable(K.audio_pin, FALSE); audio_dpms(FALSE); }
+    } else if (enc_is_dig(e)) {
         audio_dpms(on);
-    if (enc_is_dig(e)) {
         encoder_dpms_dig(on);
     } else if (enc_is_dac(e)) {
         if (IS_DCE5)
@@ -3371,6 +3426,7 @@ static void set_max_clock(void)
 BOOL radeon_kms_init(struct RadeonState *rs, int crtc)
 {
     kms_switch_pending=FALSE;
+    g_dig_be_off_mask=0;
     memset(&K, 0, sizeof(K));
     K.rs = rs;
     K.ctx = rs->atom;
@@ -3516,10 +3572,15 @@ BOOL radeon_kms_mode_valid(const struct radeon_mode *m)
  * For an unambiguously independent stale TMDS backend, clear its enable bit
  * (NI_DIG_BE_EN_CNTL_ENABLE), keeping clocks and source selection intact.
  * The remaining CRTCs are blanked/stopped by their own ATOM command tables.
- * This is display quiescence, not a claim of verified PHY power gating. */
+ * This is display quiescence, not a claim of verified PHY power gating.
+ * 0.65: also Southern Islands (DCE6): same DIG FE/BE registers and DCE5+
+ * offsets as Linux evergreen_mc_stop()/evergreen_blank_dp_output() use
+ * for SI (HDMI selected at boot, DVI kept showing a stale picture). */
 static void cayman_single_output(void)
 {
-    if (FAM != CHIP_CAYMAN || K.rs->shared || K.crtc_id < 0 || K.crtc_id >= 6) return;
+    BOOL si = radeon_family_of_chip(FAM) == RADEON_FAMILY_SI && FAM != CHIP_HAINAN;
+    const char *fam = si ? "SI" : "Cayman";
+    if ((FAM != CHIP_CAYMAN && !si) || K.rs->shared || K.crtc_id < 0 || K.crtc_id >= 6) return;
     int active=K.crtc_id, dig=cur_enc()->dig_encoder;
     uint32 ctl=RREG32(RAD_REG_EG_CRTC_CONTROL+radeon_eg_crtc_offset(active));
     uint32 fe[6],be[6],en[6];
@@ -3534,7 +3595,8 @@ static void cayman_single_output(void)
             if(v!=en[i] || RREG32(0x7140+o)!=be[i]) continue;
             WREG32(0x7144+o,v&~1u);
             uint32 rb=RREG32(0x7144+o);
-            DRAD("kms: Cayman unused TMDS DIG%u backend disable %s (PHY clocks preserved)",i,
+            if(rb!=0xffffffffu && !(rb&1u)) { g_dig_be_off[i]=v; g_dig_be_off_mask|=(uint8)(1u<<i); }
+            DRAD("kms: %s unused TMDS DIG%u backend disable %s (PHY clocks preserved)",fam,i,
                  rb!=0xffffffffu&&!(rb&1u)?"PASS":"FAIL");
         }
     }
@@ -3546,7 +3608,7 @@ static void cayman_single_output(void)
         crtc_dpms(FALSE);
         lock_crtc(ATOM_DISABLE);
         uint32 rb=RREG32(RAD_REG_EG_CRTC_CONTROL+o);
-        DRAD("kms: Cayman inactive CRTC%d off %s (control %08lx)",i,
+        DRAD("kms: %s inactive CRTC%d off %s (control %08lx)",fam,i,
              !g_atom_failed&&rb!=0xffffffffu&&!(rb&RAD_EG_CRTC_MASTER_EN)?"PASS":"FAIL",(unsigned long)rb);
         K.crtc_id=active; g_atom_failed=FALSE; /* selected commit already succeeded */
     }
@@ -3649,6 +3711,13 @@ static BOOL kms_set_mode_impl(struct RadeonState *rs, const struct radeon_mode *
         return FALSE;
     }
     cayman_single_output();
+    if (kms_switch_pending && dig && e->dig_encoder >= 0 && e->dig_encoder < 6 &&
+        (FAM == CHIP_CAYMAN || (radeon_family_of_chip(FAM) == RADEON_FAMILY_SI && FAM != CHIP_HAINAN))) {
+        uint32 o = radeon_dce5_dig_offset((unsigned)e->dig_encoder);
+        DRAD("kms: switched output on DIG%d: FE %08lx BE %08lx EN %08lx", e->dig_encoder,
+             (unsigned long)RREG32(0x7000 + o), (unsigned long)RREG32(0x7140 + o),
+             (unsigned long)RREG32(0x7144 + o));
+    }
     DRAD("kms: %ux%u set", m->hdisplay, m->vdisplay);
     return TRUE;
 }

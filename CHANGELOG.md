@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.65 — 2026-12-13
+
+### Firmware, GART and RM (Southern Islands)
+
+- Lossless firmware compression with verified original length and CRC32; the original firmware files and their metadata stay in `firmware/radeon`. See docs/0.65-firmware-gart.md.
+- SI: CPU-visible VRAM (heap 3) shared with the Picasso96 allocator, bounded to a quarter of the aperture with at least 1/8 left free for Picasso96 (no eviction as Linux TTM has, so the share stays small). `ENV:radeon.chip/rm_vram3 = off` disables only heap 3; `rm_vram = off` still disables heaps 3 and 4.
+- SI: GART placed within the VRAM address32 window where possible, dummy PTE as local VRAM, DMA segments checked before publishing PTEs, temporary mappings retired only after completion (otherwise GART/RM quarantined until reboot).
+- Constant-time RM free-space totals; no RM ABI change, no UVD changes.
+- Cache/IB: full-page proof of cache-inhibited CPU views (same MMU mask as Mesa, 0x4c2 == 0x82); the three most recent IB addresses per SI RM context stay reserved for Mesa's four-deep FIFO. See docs/0.65-cache-ib.md.
+- Heap capacities for mesa.library as a separate, versioned resource `radeon.rm.heaps.resource` (`include/rchip/rm_heaps.h`, the Linux `DRM_RADEON_GEM_INFO` equivalent): GTT, hidden and visible VRAM capacities, GART range and the current `rm_vram`/`rm_vram3` switches. Lets Mesa drop its 256 MB start-up test allocation. RM v1 ABI unchanged; RadeonHD.chip has no such resource and Mesa keeps its old probe there.
+- GTT (heap 2) block pool after Linux `ttm_pool` (`include/rchip/rm_gtt_pool.h`): a freed block the GPU is done with keeps its locked memory and its started DMA and serves the next buffer of the same size; only the GART entries are given back. At most 64 MB in 64 blocks, oldest first out; drained completely when main memory runs short. Saves AllocVecTags/AVT_Lock and StartDMA on reuse (Mesa context create/destroy cycles).
+- Log: the heap 3 limit is printed as a quarter of the aperture (was printed as half).
+- Linux model for client command buffers on all SI chips: after a mesa.library command buffer only the barrier, the coherency register and the fence follow; the next native 2D operation restores the complete 2D state itself (after the full barrier), with its own ring reserve (256 dwords, checked at run time and logged as "step 3b"). No Mesa marker needed; `ENV:radeon.chip/defer_2d = off` restores after every command buffer as before. See docs/GART-HOTPATH-0.65.md.
+
+### Display-side audio (Southern Islands)
+
+- DCE6 endpoint activation order as Linux (`dce_v6_0`): endpoint off during detection and link changes, on after transmitter, DTO/AFMT and packet setup, with readback check; unrelated DTO source bits kept.
+- AZALIA_SCLK_CONTROL golden bits checked at the initialization stages.
+- The PCI HDA function is visited once per boot, early: AmigaOne BAR64 high-dword repair (verified, decode/BME off during the repair) and a read-only snapshot. Later checkpoints read only GPU-side registers. See docs/0.65-si-audio.md.
+
+### Display (Southern Islands)
+
+- Single active output as on Cayman: after the selected mode is committed, other CRTCs still running from the VBIOS are switched off by their ATOM tables, and an independent stale TMDS backend (DIG BE enable bit only, PHY clocks kept) is disabled. Fixes the stale ghost picture on a DVI monitor when HDMI is selected at boot (HD 7000/R7/R9, not Hainan). Log: "kms: SI inactive CRTCn off", "kms: SI unused TMDS DIGn backend disable". The cleared backend enable bit is restored before that DIG is enabled again (RadeonInfo manual switch HDMI -> DVI stayed black on both monitors; the ATOM encoder tables do not set it). Log: "kms: DIGn backend enable restored for this output", after a switch "kms: switched output on DIGn: FE/BE/EN".
+
+### Cayman
+
+- Visible Picasso96 card-memory blocks on 512-byte GPU boundaries (native Mesa colour attachments); other families keep 256 bytes. See docs/0.64-cayman-mesa-alignment.txt.
+
+### Validation
+
+Host checks, host tests, family builds and firmware checks pass. Native build and hardware verification of the 0.65 changes are pending.
+
 ## 0.64 — 2026-12-04
 
 Complete update to 0.63, with the following changes consolidated into a single release.
@@ -20,6 +52,8 @@ Complete update to 0.63, with the following changes consolidated into a single r
 - Added driver-owned display connector inventory (HPD/DDC/AUX/EDID), monitor identification, active-output status, rescan and guarded manual connector selection at the current Workbench resolution. The Switch and Rescan controls use compact natural widths.
 
 ### Improved / fixed
+
+- Integrated the Cayman topology resource v1 required by Mesa r600 0.57 directly into the driver. Exposes validated initialization geometry, masks, GART/VRAM capacities and clock; existing RadeonHD RM v1 ABI unchanged. Includes publication diagnostics and a boot-time query check. Native target verification pending.
 
 - Correct FAST restart: never reuse prior-boot PCI, interface, BoardInfo, allocator or worker-task pointers. Acquire fresh OS objects and rebuild the runtime at resident entry. Prepare hardware through the existing Exec reset callback, stop new drawing/display/DPM submissions and check retained GPU state before restarting. Confirmed on the HD 6950 (QEMU/VFIO): five Warm Reboots in a row, each with reset preparation PASS and a complete fresh initialization; SI and CIK not yet tested.
 - Fix RadeonInfo compilation with the AmigaOS SDK by using only supported DOS command tags and two private NIL: streams.

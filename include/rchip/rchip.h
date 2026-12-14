@@ -230,6 +230,8 @@ BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc);
  * surface addresses in 256-byte units (GRPH_PRIMARY_SURFACE_ADDRESS
  * bits 7:0 are ignored), so every block can be scanned out. */
 #define RCHIP_MEM_ALIGN  256
+/* Cayman r600 linear native bitmap attachments require 512-byte bases. */
+#define RCHIP_MEM_ALIGN_CAYMAN 512
 /* FAST restart: invalidate only software references at new resident entry. */
 void   rchip_new_boot(void);
 BOOL   rchip_boot_after_reset(void);
@@ -247,6 +249,8 @@ void   rchip_mem_exit(struct RChip *rc);
 void   rchip_mem_fill_vtable(struct BoardInfo *bi);
 /* TRUE if mem lies in card memory; *off = its VRAM offset */
 BOOL   rchip_mem_offset(const struct RChip *rc, const void *mem, uint32 *off);
+BOOL rchip_mem_rm_alloc(struct RChip *,uint32,uint32,uint32 *);
+BOOL rchip_mem_rm_free(struct RChip *,uint32,uint32);
 BOOL   rchip_mem_contains(struct RChip *rc, uint64 off, uint64 bytes);
 
 /* rchip_modes.c */
@@ -320,6 +324,7 @@ void   rchip_irq_resume(struct RChip *rc);
 void   rchip_bridge_prefetch(struct RChip *rc);
 /* rchip_audio.c (0.62): audio diagnosis, log only */
 void   rchip_audio_report(struct RChip *rc);
+void   rchip_audio_si_checkpoint(struct RChip *rc, const char *stage, BOOL early, BOOL restore_clock);
 void   rchip_audio_display_dump(struct RChip *rc, const char *when);
 void   rchip_audio_after_modeset(struct RChip *rc);
 
@@ -364,6 +369,8 @@ BOOL   rchip_dpm_init(struct RChip *rc);       /* where the clocks were raised s
 void   rchip_dpm_late(struct RChip *rc);       /* end of init, before the first mode set */
 volatile uint32 *rchip_info_force_req(void); /* 0.60f: rchip_info.c */
 void   rchip_rm_set_vram(BOOL on);           /* 0.60h: rchip_rm.c, test switch ENV radeon.chip/rm_vram */
+void   rchip_rm_set_vram3(BOOL on);          /* ENV radeon.chip/rm_vram3: heap 3 only */
+void   rchip_rm_set_defer_2d(BOOL on);       /* ENV radeon.chip/defer_2d */
 void   rchip_dpm_display(struct RChip *rc, const struct radeon_mode *m);   /* after a mode set */
 void   rchip_dpm_info(struct RChip *rc);       /* DPM tables into the info block */
 

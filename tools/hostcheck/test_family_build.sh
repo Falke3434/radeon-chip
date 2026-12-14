@@ -30,7 +30,7 @@ for gpu in ALL NI SI CIK; do
 done
 python3 - "$out" <<'PY'
 from pathlib import Path
-import sys
+import sys, zlib
 root=Path(sys.argv[1]); fw=Path('firmware/radeon')
 def symbols(p):
     return {a[-1]: int(a[0],16) for line in p.read_text().splitlines() if len(a:=line.split())==3 and a[1] not in ('U','u')}
@@ -45,7 +45,7 @@ for gpu in ('ALL','NI','SI','CIK'):
     if actual:
         data=(path/'firmware.bin').read_bytes()
         for name in actual:
-            assert data[sym[name]:sym[name+'_end']]==(fw/(name.removeprefix('radeon_fw_')+'.bin')).read_bytes(), name
+            assert zlib.decompress(data[sym[name]:sym[name+'_end']],-15)==(fw/(name.removeprefix('radeon_fw_')+'.bin')).read_bytes(), name
     assert ('ni_vs' in sym)==(gpu in ('ALL','NI'))
     assert ('sh_vs' in sym)==(gpu in ('ALL','SI'))
     dpm=symbols(path/'dpm.nm')

@@ -50,11 +50,12 @@ int radeon_cayman_gpu_init(struct RadeonState *rs)
     static const uint32 geom_masks[]={0x33773777u,0x70073777u,0x33773777u,
         0x73773777u,0x73773777u,0x33773777u,0x33773777u,0x33773777u,0xffffffffu};
     uint32 geom_saved[sizeof(geom_regs)/sizeof(geom_regs[0])];
-    BOOL geom_changed=FALSE;
+    BOOL geom_changed=FALSE, topo_valid=TRUE;
     if (!rs || rs->chip != CHIP_CAYMAN || rs->shared || !rs->mmio_base || rs->mmio_size < 0x20000) return -1;
     if ((RREG32(GRBM_STATUS)&GUI_ACTIVE) || (RREG32(CP_ME_CNTL)&0x14000000u)!=0x14000000u || (RREG32(DMA_RB_CNTL)|RREG32(DMA_RB_CNTL+DMA1_REGISTER_OFFSET))&1) return -1;
     for (i=0;i<radeon_num_crtc(rs->chip);i++) if (RREG32(0x6e70+radeon_eg_crtc_offset(i))&1) display_active=1;
     rs->cayman_tiling_valid = FALSE;
+    rs->cayman_topo_valid = FALSE;
     (void)RREG32(MC_SHARED_CHMAP);
     ramcfg = RREG32(MC_ARB_RAMCFG);
     if (!radeon_cayman_mc_geometry(CAYMAN_GB_ADDR_CONFIG_GOLDEN,ramcfg,&gb_addr_config) ||
@@ -97,7 +98,11 @@ int radeon_cayman_gpu_init(struct RadeonState *rs)
 
 		WREG32(GRBM_GFX_INDEX, INSTANCE_BROADCAST_WRITES | SE_INDEX(i));
 		WREG32(RLC_GFX_INDEX, INSTANCE_BROADCAST_WRITES | SE_INDEX(i));
-		rb_disable_bitmap = (RREG32(CC_RB_BACKEND_DISABLE) & 0x00ff0000) >> 16;
+		{ uint32 raw = RREG32(CC_RB_BACKEND_DISABLE);
+          if (raw == 0xffffffffu) topo_valid=FALSE;
+          rb_disable_bitmap = (raw & 0x00ff0000) >> 16;
+          rs->cayman_topo_rb[i] = (~rb_disable_bitmap)&0xfu;
+        }
 		tmp <<= 4;
 		tmp |= rb_disable_bitmap & 0xf;
 	}
@@ -120,7 +125,11 @@ int radeon_cayman_gpu_init(struct RadeonState *rs)
 
 		WREG32(GRBM_GFX_INDEX, INSTANCE_BROADCAST_WRITES | SE_INDEX(i));
 		WREG32(RLC_GFX_INDEX, INSTANCE_BROADCAST_WRITES | SE_INDEX(i));
-		simd_disable_bitmap = (RREG32(CC_GC_SHADER_PIPE_CONFIG) & 0xffff0000) >> 16;
+		{ uint32 raw = RREG32(CC_GC_SHADER_PIPE_CONFIG);
+          if (raw == 0xffffffffu) topo_valid=FALSE;
+          simd_disable_bitmap = (raw & 0xffff0000) >> 16;
+          rs->cayman_topo_simd[i] = (~simd_disable_bitmap)&0xfffu;
+        }
 		DRAD("cayman: SE%u SIMD disable mask 0x%03x", (unsigned)i, (unsigned)(simd_disable_bitmap & 0xfffu));
 		/* Each SE contributes exactly 16 bits, including four absent SIMDs. */
 		tmp = (tmp << 16) | ((simd_disable_bitmap & 0xfffu) | 0xf000u);
@@ -263,6 +272,10 @@ int radeon_cayman_gpu_init(struct RadeonState *rs)
     }
     rs->cayman_tile_config = tiling.tile_config;
     rs->cayman_tiling_valid = !display_active;
+    rs->cayman_topo_gb = RREG32(GB_ADDR_CONFIG);
+    rs->cayman_topo_ram = ramcfg;
+    rs->cayman_topo_valid = topo_valid && rs->cayman_tiling_valid &&
+        rs->cayman_topo_gb != 0xffffffffu;
     DRAD("cayman: tiling config %04lx: %lu pipes, %lu banks, %lu B interleave, %lu KB row, backend %08lx%s",
          (unsigned long)tiling.tile_config, (unsigned long)tiling.pipes,
          (unsigned long)tiling.banks, (unsigned long)tiling.interleave_bytes,

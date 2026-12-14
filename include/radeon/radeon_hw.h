@@ -158,6 +158,10 @@ struct RadeonState {
     /* Internal Cayman geometry, not part of the published RChipInfo ABI. */
     uint32 cayman_tile_config, cayman_backend_map, cayman_active_simds;
     BOOL cayman_tiling_valid;
+    /* Internal init-derived snapshot; not part of RChipInfo/RM v1 ABI. */
+    uint32 cayman_topo_gb, cayman_topo_ram;
+    uint32 cayman_topo_simd[2], cayman_topo_rb[2];
+    BOOL cayman_topo_valid;
 };
 
 #define RADEON_CLK_VALID       0x01    /* radeon_atom_raise_clocks ran up to FirmwareInfo */
@@ -308,13 +312,16 @@ BOOL   radeon_pci_attach(struct RadeonState *rs, struct PCIDevice *dev);
  * graphics.library is up. */
 struct PCIDevice *radeon_pci_find_gpu(struct PCIIFace *IPCI, uint16 want_device);
 void   radeon_pci_close(struct RadeonState *rs);
-/* 0.62: hda (may be NULL) is called with the HD Audio function and its
- * register BAR before it is released -- radeon.chip queries the
- * controller and codec there (rchip_audio.c); the probe passes NULL and
- * stays read only */
+/* HDA hook (optional): called only for an unambiguous companion function.
+ * Hook must acquire its own exclusive lock before touching its BAR.
+ * Probe passes NULL and stays configuration-space read only. */
 typedef void (*radeon_hda_hook)(struct RadeonState *rs, struct PCIDevice *dev,
-                                uint32 base, uint32 size);
+                                uint32 base, uint32 physical, uint32 size);
 void   radeon_pci_audio_report(struct RadeonState *rs, radeon_hda_hook hda); /* 0.62: HD Audio function */
+/* Config validation/repair, only with caller-held HDA lock. */
+BOOL radeon_hda_prepare_bar(struct PCIDevice *d, uint32 base, uint32 phys, uint32 size, BOOL early);
+void radeon_hda_snapshot(struct RadeonState *rs, struct PCIDevice *d,
+                         uint32 base, uint32 phys, uint32 size, BOOL early);
 const struct RadeonIdEntry *radeon_id_lookup(uint16 device);
 enum RadeonFamily radeon_family_of_chip(enum radeon_family chip);
 const char *radeon_chip_name(enum radeon_family chip);
@@ -327,6 +334,7 @@ BOOL   radeon_mmu_set_attrs(struct ExecIFace *IExec, uint32 addr, uint32 size,
 /* Read-only: MMU attributes of one address (0xFFFFFFFF if the mmu interface
  * is unavailable). */
 uint32 radeon_mmu_get_attrs(struct ExecIFace *IExec, uint32 addr);
+BOOL radeon_mmu_ci_range(struct ExecIFace *IExec,uint32 addr,uint32 size);
 
 /* ---- radeon_bios.c ---------------------------------------------------- */
 BOOL   radeon_bios_load(struct RadeonState *rs, const char *path_or_null); /* radeon_bios_file.c, tool only */
@@ -586,6 +594,7 @@ BOOL   radeon_si_gfx_composite_ok(struct RadeonState *rs);   /* self-test passed
  * colour-1 modulation); words 0..15 from radeon_si_gfx_composite_words */
 /* 0.52: command buffers of a client (radeon.chip's RM resource) */
 BOOL   radeon_si_gfx_client_ib(struct RadeonState *rs, uint64 ib_gpu, uint32 ndw, uint32 *seq);
+BOOL   radeon_si_gfx_client_ib_mode(struct RadeonState *rs, uint64 ib_gpu, uint32 ndw, uint32 *seq, BOOL defer_2d);
 BOOL   radeon_si_gfx_seq_done(struct RadeonState *rs, uint32 seq);
 BOOL   radeon_si_gfx_seq_wait(struct RadeonState *rs, uint32 seq);
 BOOL   radeon_si_gfx_composite_mask_ok(struct RadeonState *rs);
@@ -679,6 +688,7 @@ struct radeon_gfx_stats {
     uint32 fence_lost;                      /* fence in main memory not written (0.48) */
     uint32 fence_late;                      /* ... but there on the second read (0.60h) */
     uint32 client_ibs;                      /* command buffers of the RM client (0.52) */
+    uint32 restores, restore_max_dw, restore_overrun; /* deferred 2D state restores (0.65) */
     uint64 t_begin, t_emit, t_finish, t_wait;   /* ticks: space+barrier, state+draw, fence+doorbell, waiting */
 };
 void   radeon_si_gfx_get_stats(struct RadeonState *rs, struct radeon_gfx_stats *out, BOOL reset);

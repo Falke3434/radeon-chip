@@ -56,6 +56,8 @@ if ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
     docker pull "${IMAGE}"
 fi
 
+python3 "${SRC_DIR}/tools/pack_firmware.py" --check
+
 # --- Build im Container -----------------------------------------------------
 # Quellbaum unter /work, Dateien mit der eigenen UID/GID anlegen.
 if [ "${GPU}" = FAMILIES ]; then

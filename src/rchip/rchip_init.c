@@ -182,6 +182,8 @@ BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc)
         return FALSE;
     }
 
+    rchip_audio_si_checkpoint(rc, "before VBIOS/golden", TRUE, FALSE);
+
     /* --- 4. video BIOS --- */
     if (radeon_bios_read_from_card(rs))
         radeon_atom_setup(rs);
@@ -227,6 +229,7 @@ BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc)
             DCHIP("golden registers of the Linux driver written (%u entries%s)", ng,
                   rs->chip==CHIP_CAYMAN?"; Cayman address geometry deferred":"; all of the table");
     }
+    rchip_audio_si_checkpoint(rc, "after golden", FALSE, FALSE);
     struct RadeonCaymanDisplaySave ds;
     BOOL stopped = FALSE;
     if (rs->chip == CHIP_CAYMAN && !rs->shared)
@@ -302,6 +305,7 @@ BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc)
         }
     }
     if (stopped) radeon_cayman_display_resume(rs, &ds);
+    rchip_audio_si_checkpoint(rc, "after DPM/clock init", FALSE, TRUE);
     rc->fb_gpu  = (uint64)(rad_rreg32(rs, 0x2024) & 0xFFFFu) << 24;
     rc->res_off = rs->vram_aperture - RCHIP_RESERVED_VRAM;
     rc->res_gpu = rc->fb_gpu + rc->res_off;
@@ -319,6 +323,7 @@ BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc)
 
     rchip_fill_vtable(bi);
     rchip_gfx_init(rc);
+    rchip_audio_si_checkpoint(rc, "after graphics/RLC init", FALSE, TRUE);
     rchip_accel_init(rc, bi);
     rchip_reset_install(rc);
     if (!rs->shared) rchip_rm_init(rc);
@@ -339,6 +344,7 @@ BOOL rchip_InitCard(struct BoardInfo *bi, APTR cardDesc)
     /* 0.60b: as at the end of Linux radeon_modeset_init(): DPM late init
      * and first power state before any mode set */
     rchip_dpm_late(rc);
+    rchip_audio_si_checkpoint(rc, "after DPM late init", FALSE, TRUE);
     /* 0.60: without mode setting the firmware mode stays: tell DPM now
      * (with mode setting this comes with the first mode set) */
     if (!rc->kms && rc->crtc >= 0)

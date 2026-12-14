@@ -1,4 +1,4 @@
-# radeon.chip — 0.64
+# radeon.chip — 0.65
 
 A free Picasso96 chip driver for ATI/AMD Radeon graphics cards on
 AmigaOS 4.1 PPC (big endian), written from scratch.
@@ -8,7 +8,13 @@ hardware.** Hardware tests have been performed on Radeon R9 270X (Pitcairn)
 and HD 6950 (Cayman) in QEMU (AmigaOne) with VFIO passthrough. Other cards
 and real AmigaOS hardware are not confirmed by these tests.
 
-Version **0.64** consolidates all development since 0.63, including the
+Version **0.65** adds lossless firmware packing, SI GART/RM corrections and
+CPU-visible VRAM for Mesa (heap 3), the Linux-style deferred 2D state restore
+after Mesa command buffers on all SI chips, and SI display-side HDMI audio
+(see [CHANGELOG.md](CHANGELOG.md) and the 0.65 documents in `docs/`).
+Hardware qualification of these changes is pending.
+
+Version **0.64** consolidated all development since 0.63, including the
 FAST-reboot fresh-initialization path (Warm Reboot confirmed five times in a
 row on the HD 6950 in QEMU; SI and CIK not yet tested). See
 [CHANGELOG.md](CHANGELOG.md), [warm-reboot notes](docs/0.64-warm-reboot.txt)
@@ -19,6 +25,11 @@ The project reuses its own SI drawing and synchronization infrastructure where
 applicable. RadeonHD 3.7 recovery/disassembly and measured behavior are only
 supplementary AmigaOS references, not original source or a correctness oracle.
 No proprietary implementation is incorporated.
+
+The Cayman topology companion resource required by Mesa r600 0.57 is
+now integrated into this source tree. No separate Mesa driver patch is
+needed. See [RM API](docs/RM_API.md#separate-cayman-topology-resource-v1-integrated-in-064)
+for the boot-time query check.
 
 ## Driver modules and supported graphics cards
 
@@ -150,6 +161,18 @@ For Cayman all three DPM levels were observed during development. Actual
 fan PWM/RPM and effective thermal throttling have not been verified; BIOS
 fan data is nominal and table voltages are not physical measurements.
 See the [technical status](docs/0.64-status.txt) for diagnostic switches.
+
+### Mesa switches (Southern Islands)
+
+| Setting | Effect |
+|---|---|
+| `SetEnv SAVE radeon.chip/defer_2d off` | restore the 2D state after every mesa.library command buffer (default: before the next 2D operation, as Linux) |
+| `SetEnv SAVE radeon.chip/rm_vram3 off` | no Mesa buffers in CPU-visible card memory (heap 3); heap 4 stays |
+| `SetEnv SAVE radeon.chip/rm_vram off` | no Mesa buffers in card memory at all (heaps 3 and 4) |
+
+All are read once after boot. mesa.library reads the resulting heap
+capacities from `radeon.rm.heaps.resource` instead of probing with a
+256 MB test allocation.
 
 ## Family-specific builds
 

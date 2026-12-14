@@ -6,6 +6,11 @@
  */
 #include "radeon/radeon_hw.h"
 #include "radeon/radeon_build_family.h"
+#include "radeon/radeon_cache_attrs.h"
+#include "radeon/radeon_si_audio.h"
+#ifndef RADEON_HOSTCHECK
+#include <exec/exectags.h>
+#endif
 
 /* ------------------------------------------------------------------------
  * Device ID -> chip.  The table itself is generated from Linux
@@ -233,7 +238,7 @@ struct PCIDevice *radeon_pci_find_gpu(struct PCIIFace *IPCI, uint16 want_device)
  * class 04 subclass 03) -- read only, PCI configuration space.  On real
  * hardware it is function 1 of the GPU's slot; in QEMU a passed-through
  * function appears in a slot of its own unless it was given
- * multifunction=on, so any ATI HD Audio device counts, the same slot first. */
+ * explicitly assigned a shared slot, so prefer the matching family and slot. */
 static const char *hda_name(uint16 dev)
 {
     switch (dev) {
@@ -262,29 +267,49 @@ void radeon_pci_audio_report(struct RadeonState *rs, radeon_hda_hook hda)
     struct PCIDevice *best = NULL;
     UBYTE gb = 0, gd = 0, gf = 0;
     BOOL same = FALSE;
-    int found = 0;
+    unsigned found = 0, same_count = 0, gpu_count = 0;
+    uint32 seen[32]; unsigned nseen = 0;
+    uint16 expected = radeon_hda_expected_id(rs->chip);
 
-    if (!IPCI || !rs->pci)
+    if (!IPCI || !rs->pci || !expected)
         return;
     rs->pci->GetAddress(&gb, &gd, &gf);
     for (uint32 idx = 0; idx < 32; idx++) {
         struct PCIDevice *d = IPCI->FindDeviceTags(FDT_VendorID, RADEON_PCI_VENDOR_ATI,
                                                    FDT_Index, idx, TAG_DONE);
-        if (!d || d == rs->pci)
+        if (!d) continue;
+        UBYTE b = 0, dv = 0, f = 0;
+        d->GetAddress(&b, &dv, &f);
+        uint32 key = ((uint32)b << 16) | ((uint32)dv << 8) | f;
+        BOOL duplicate = FALSE;
+        for (unsigned j = 0; j < nseen; j++) if (seen[j] == key) duplicate = TRUE;
+        if (duplicate) {
+            if (d != rs->pci && d != best) IPCI->FreeDevice(d);
             continue;
-        if ((d->ReadConfigLong(RAD_PCI_REVISION_CLASS) >> 16) != 0x0403) {
+        }
+        seen[nseen++] = key;
+        uint32 cls = d->ReadConfigLong(RAD_PCI_REVISION_CLASS) >> 8;
+        if ((cls >> 16) == RAD_PCI_CLASS_DISPLAY) gpu_count++;
+        if (d == rs->pci) continue;
+        if (cls != 0x040300u || d->ReadConfigWord(RAD_PCI_VENDOR_ID) != RADEON_PCI_VENDOR_ATI ||
+            d->ReadConfigWord(RAD_PCI_DEVICE_ID) != expected) {
             IPCI->FreeDevice(d);
             continue;
         }
-        UBYTE b = 0, dv = 0, f = 0;
-        d->GetAddress(&b, &dv, &f);
+        BOOL local = b == gb && dv == gd;
         found++;
-        if (!best || (b == gb && dv == gd && !same)) {
+        if (local) same_count++;
+        if (!best || (local && !same)) {
             if (best) IPCI->FreeDevice(best);
             best = d;
-            same = (b == gb && dv == gd);
-        } else
-            IPCI->FreeDevice(d);
+            same = local;
+        } else IPCI->FreeDevice(d);
+    }
+    if (best && (same_count > 1 || (!same && (found != 1 || gpu_count != 1)))) {
+        DRAD("audio: ambiguous HDMI companion (GPU %u, HDA %u, same slot %u); skipped",
+             gpu_count, found, same_count);
+        IPCI->FreeDevice(best);
+        return;
     }
     if (!best) {
         DRAD("audio: no HD Audio function of the card visible on the PCI bus "
@@ -296,14 +321,14 @@ void radeon_pci_audio_report(struct RadeonState *rs, radeon_hda_hook hda)
         uint16 vid = best->ReadConfigWord(RAD_PCI_VENDOR_ID), did = best->ReadConfigWord(RAD_PCI_DEVICE_ID);
         uint16 cmd = best->ReadConfigWord(0x04), sts = best->ReadConfigWord(0x06);
         uint32 rc = best->ReadConfigLong(RAD_PCI_REVISION_CLASS);
-        uint32 bar0 = best->ReadConfigLong(0x10), sub = best->ReadConfigLong(0x2C);
+        uint32 bar0 = best->ReadConfigLong(0x10), bar1 = best->ReadConfigLong(0x14), sub = best->ReadConfigLong(0x2C);
         uint8 line = best->ReadConfigByte(0x3C), pin = best->ReadConfigByte(0x3D);
         struct PCIResourceRange *r = best->GetResourceRange(0);
         best->GetAddress(&b, &dv, &f);
         DRAD("audio: %04x:%04x rev %02x (%s) at PCI %u:%u.%u%s",
              (unsigned)vid, (unsigned)did, (unsigned)(rc & 0xFF), hda_name(did),
              (unsigned)b, (unsigned)dv, (unsigned)f,
-             same ? ", same slot as the GPU" : ", other slot than the GPU (QEMU without multifunction=on?)");
+             same ? ", same slot as the GPU" : ", unique matching companion in a separate PCI slot");
         DRAD("audio:   subsystem %04lx:%04lx, class %06lx, command 0x%04x (memory %s, bus master %s, INTx %s), status 0x%04x",
              (unsigned long)(sub & 0xFFFF), (unsigned long)(sub >> 16), (unsigned long)(rc >> 8),
              (unsigned)cmd, (cmd & 2) ? "on" : "off", (cmd & 4) ? "on" : "off",
@@ -317,14 +342,131 @@ void radeon_pci_audio_report(struct RadeonState *rs, radeon_hda_hook hda)
         DRAD("audio:   interrupt line %u, pin %c%s", (unsigned)line,
              pin >= 1 && pin <= 4 ? (char)('A' + pin - 1) : '-',
              line == 0xFF ? " -- not set up by the firmware" : "");
-        if (found > 1)
-            DRAD("audio:   %d ATI HD Audio functions found, the first is shown", found);
-        if (hda && r && (r->Flags & PCI_RANGE_MEMORY))
-            hda(rs, best, r->BaseAddress, r->Size);
-        if (r)
-            best->FreeResourceRange(r);
+        DRAD("audio:   BAR raw %08lx:%08lx", (unsigned long)bar1, (unsigned long)bar0);
+        BOOL memory = r && (r->Flags & PCI_RANGE_MEMORY);
+        uint32 base = r ? r->BaseAddress : 0, phys = r ? r->Physical : 0, size = r ? r->Size : 0;
+        if (r) best->FreeResourceRange(r);
+        if (hda && memory) hda(rs, best, base, phys, size);
         IPCI->FreeDevice(best);
     }
+}
+
+/* PCI PM state is diagnostic only. Never wake a separate PCI function here. */
+static int hda_pci_state(struct PCIDevice *d)
+{
+    if (!(d->ReadConfigWord(6) & 0x10u)) return -1;
+    unsigned cap = d->ReadConfigByte(0x34) & 0xfcu;
+    for (unsigned n = 0; n < 48 && cap >= 0x40 && cap <= 0xf8; n++) {
+        unsigned hdr = d->ReadConfigWord(cap);
+        if ((hdr & 0xffu) == 1u) return d->ReadConfigWord(cap + 4) & 3u;
+        cap = (hdr >> 8) & 0xfcu;
+    }
+    return -1;
+}
+
+/* Same BAR repair policy as radeon.audio r14, only during SI HardwareInit.
+ * On any unverified repair, do not access MMIO; leave decode and BME off.
+ * The ordinary diagnostics and later mode sets never write PCI config. */
+static BOOL hda_bar_repair(struct PCIDevice *d, uint32 lo, uint32 base,
+                           uint32 phys, uint32 size, uint16 command)
+{
+    d->WriteConfigWord(4, command & ~6u);
+    if (d->ReadConfigWord(4) & 6u) {
+        DRAD("audio: BAR64 repair refused: cannot disable decode/BME");
+        return FALSE;
+    }
+    d->WriteConfigLong(0x14, 0);
+    struct PCIResourceRange *r = d->GetResourceRange(0);
+    BOOL match = r && (r->Flags & PCI_RANGE_MEMORY) && r->BaseAddress == base &&
+                 r->Physical == phys && r->Size == size;
+    if (r) d->FreeResourceRange(r);
+    if (!match || d->ReadConfigLong(0x14) != 0 || d->ReadConfigLong(0x10) != lo) {
+        DRAD("audio: BAR64 repair FAILED; decode/BME left off, no MMIO");
+        return FALSE;
+    }
+    d->WriteConfigWord(4, command);
+    if (d->ReadConfigWord(4) != command) {
+        d->WriteConfigWord(4, command & ~6u);
+        DRAD("audio: BAR64 command restore FAILED; no MMIO");
+        return FALSE;
+    }
+    DRAD("audio: SI boot BAR64 repair PASS; original PCI command restored");
+    return TRUE;
+}
+
+/* Caller owns the selected HDA PCI function exclusively. */
+BOOL radeon_hda_prepare_bar(struct PCIDevice *d, uint32 base, uint32 phys,
+                            uint32 size, BOOL early)
+{
+    uint16 cmd = d->ReadConfigWord(4);
+    uint32 lo = d->ReadConfigLong(0x10), hi = d->ReadConfigLong(0x14);
+    int pm = hda_pci_state(d);
+    DRAD("audio: HDA PCI snapshot PM D%d (-1=no PM capability), BAR %08lx:%08lx",
+         pm, (unsigned long)hi, (unsigned long)lo);
+    if (!(cmd & 2u) || pm > 0 || !radeon_hda_bar_matches(lo, phys, base, size)) {
+        DRAD("audio: HDA MMIO skipped: disabled decode, power state or BAR mismatch");
+        return FALSE;
+    }
+    if (hi != 0 && (!early || pm != 0 || hi != 0xffffffffu ||
+                    !hda_bar_repair(d, lo, base, phys, size, cmd))) {
+        DRAD("audio: HDA MMIO skipped: invalid/unsupported BAR64 high dword");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+void radeon_hda_snapshot(struct RadeonState *rs, struct PCIDevice *d,
+                         uint32 base, uint32 phys, uint32 size, BOOL early)
+{
+    if (rs->shared || !rs->pci_locked) return;
+    if (!d->Lock(PCI_LOCK_EXCLUSIVE)) {
+        DRAD("audio: HDA snapshot skipped (controller owned by another driver)");
+        return;
+    }
+    if (d->ReadConfigWord(RAD_PCI_VENDOR_ID) != RADEON_PCI_VENDOR_ATI ||
+        d->ReadConfigWord(RAD_PCI_DEVICE_ID) != radeon_hda_expected_id(rs->chip) ||
+        (d->ReadConfigLong(RAD_PCI_REVISION_CLASS) >> 8) != 0x040300u) {
+        DRAD("audio: HDA identity changed; no MMIO");
+        goto out;
+    }
+    struct PCIResourceRange *range = d->GetResourceRange(0);
+    BOOL same = range && (range->Flags & PCI_RANGE_MEMORY) && range->BaseAddress == base &&
+                range->Physical == phys && range->Size == size;
+    if (range) d->FreeResourceRange(range);
+    if (!same) {
+        DRAD("audio: HDA resource changed; no MMIO");
+        goto out;
+    }
+    if (!radeon_hda_prepare_bar(d, base, phys, size,
+        early && radeon_family_of_chip(rs->chip) == RADEON_FAMILY_SI)) goto out;
+    if (!radeon_mmu_set_attrs(rs->IExec, base, size, MEMATTRF_WRITETHROUGH,
+                             MEMATTRF_CACHEINHIBIT | MEMATTRF_GUARDED)) goto out;
+    /* Verify every page before using the CPU mapping. No HDA writes. */
+    struct ExecBase *sys = *(struct ExecBase **)4;
+    struct MMUIFace *mmu = (struct MMUIFace *)rs->IExec->GetInterface((struct Library *)sys, "mmu", 1, NULL);
+    if (!mmu) goto out;
+    BOOL mapped = TRUE;
+    for (uint32 off = 0; off < size; ) {
+        uint32 attrs = mmu->GetMemoryAttrs((APTR)(base + off), 0);
+        if ((attrs & (MEMATTRF_CACHEINHIBIT | MEMATTRF_GUARDED | MEMATTRF_WRITETHROUGH)) !=
+            (MEMATTRF_CACHEINHIBIT | MEMATTRF_GUARDED)) mapped = FALSE;
+        uint32 step = 4096u - ((base + off) & 4095u);
+        if (step >= size - off) break;
+        off += step;
+    }
+    rs->IExec->DropInterface((struct Interface *)mmu);
+    if (!mapped) {
+        DRAD("audio: HDA MMU attributes not verified; no MMIO");
+        goto out;
+    }
+    uint32 cap = rad_mmio_read32(base), pay = rad_mmio_read32(base + 4);
+    uint32 ctl = rad_mmio_read32(base + 8), sts = rad_mmio_read32(base + 12);
+    DRAD("audio: HDA snapshot raw %08lx %08lx %08lx %08lx; version %u.%u GCAP %04x %s (read only)",
+         (unsigned long)cap, (unsigned long)pay, (unsigned long)ctl, (unsigned long)sts,
+         (unsigned)(cap >> 24), (unsigned)((cap >> 16) & 255u), (unsigned)(cap & 65535u),
+         radeon_hda_caps_valid(cap) ? "PASS" : "INVALID");
+out:
+    d->Unlock();
 }
 
 BOOL radeon_pci_open(struct RadeonState *rs, uint16 want_device)
@@ -491,6 +633,36 @@ uint32 radeon_mmu_get_attrs(struct ExecIFace *IExec, uint32 addr)
     a = IMMU->GetMemoryAttrs((APTR)addr, 0);
     IExec->DropInterface((struct Interface *)IMMU);
     return a;
+}
+
+#ifndef RADEON_HOSTCHECK
+static uint32_t radeon_page_attrs(void *opaque,uintptr_t address)
+{
+    struct MMUIFace *mmu=opaque;
+    return mmu->GetMemoryAttrs((APTR)address,0);
+}
+#endif
+/* A positive result applies only to the immutable, driver-owned BAR mapping.
+ * Do not change GTT/system RAM attributes, nor guess from a heap number. */
+BOOL radeon_mmu_ci_range(struct ExecIFace *IExec,uint32 addr,uint32 size)
+{
+#ifdef RADEON_HOSTCHECK
+    (void)IExec;(void)addr;(void)size;return FALSE;
+#else
+    uint32 page=0;
+    if(!IExec->GetCPUInfoTags||!IExec->SuperState||!IExec->UserState)return FALSE;
+    IExec->GetCPUInfoTags(GCIT_ExecPageSize,&page,TAG_DONE);
+    struct MMUIFace *mmu=(struct MMUIFace *)IExec->GetInterface((struct Library *)IExec->Data.LibBase,"mmu",1,NULL);
+    if(!mmu)return FALSE;
+    BOOL ok=FALSE;
+    if(mmu->GetMemoryAttrs){
+        APTR stack=IExec->SuperState();
+        ok=radeon_ci_range(addr,size,page,radeon_page_attrs,mmu);
+        if(stack)IExec->UserState(stack);
+    }
+    IExec->DropInterface((struct Interface *)mmu);
+    return ok;
+#endif
 }
 
 /* evergreen_fix_pci_max_read_req_size: PCIe capability, Device Control. */

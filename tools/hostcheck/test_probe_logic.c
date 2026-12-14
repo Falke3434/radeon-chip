@@ -23,6 +23,7 @@
 #include <sys/mman.h>
 #include "radeon/radeon_hw.h"
 #include "radeon/radeon_golden.h"
+#include "radeon/radeon_si_audio.h"
 #include "radeon/radeon_build_family.h"
 #include "radeon/radeon_module.h"
 #include "radeon/radeon_ni_pm4.h"
@@ -85,6 +86,64 @@ static void fpci_setup(BOOL lock_ok, BOOL mem_on)
     fpci_bars[4] = (struct PCIResourceRange){ 0x00001000u, 0x00001000u, 0x00000100u, PCI_RANGE_IO };
     fpci_lock_ok = lock_ok;
     fpci_cfg_writes = fpci_unlocks = fpci_locks = 0;
+}
+
+/* SI audio policy and actual BAR preparation with mocked PCI config. */
+static void test_si_audio(void)
+{
+    const uint32 base = 0xa0040000u, size = 0x4000u;
+    assert(si_azalia_clock_value(0xa5a50030u) == 0xa5a50011u);
+    assert(si_azalia_clock_valid(0xa5a50011u));
+    assert(!si_azalia_clock_valid(0xffffffffu));
+    assert(!si_azalia_clock_valid(0x10));
+    assert(si_azalia_connected(0x185600f0u));
+    assert(!si_azalia_connected(0x40000000u));
+    assert(!si_azalia_connected(0x80000000u));
+    assert(!si_azalia_connected(0xffffffffu));
+    assert(si_azalia_dto_source(0xf0000017u, 2, FALSE) == 0xf0000002u);
+    assert(si_azalia_dto_source(0xf0000000u, 5, TRUE) == 0xf0000015u);
+    assert(radeon_hda_expected_id(CHIP_PITCAIRN) == 0xaab0);
+    assert(radeon_hda_expected_id(CHIP_CAYMAN) == 0xaa80);
+    assert(radeon_hda_expected_id(CHIP_HAINAN) == 0);
+    assert(radeon_hda_caps_valid(0x01001001u));
+    assert(!radeon_hda_caps_valid(0));
+    assert(!radeon_hda_caps_valid(0xffffffffu));
+    assert(!radeon_hda_caps_valid(0x01000001u));
+    fpci_setup(TRUE, TRUE);
+    fpci_cfg[0x04 / 4] = 0x00100406u; /* capability list, INTx disabled, memory/BME */
+    fpci_cfg[0x10 / 4] = base | 4u;
+    fpci_cfg[0x14 / 4] = 0xffffffffu;
+    fpci_cfg[0x34 / 4] = 0x50;
+    fpci_cfg[0x50 / 4] = 1u;
+    fpci_cfg[0x54 / 4] = 0u; /* PMCSR D0 */
+    fpci_bars[0] = (struct PCIResourceRange){base, base, size, PCI_RANGE_MEMORY};
+    assert(!radeon_hda_prepare_bar(&fpci_dev, base, base, size, FALSE));
+    assert(fpci_cfg_writes == 0);
+    assert(!radeon_hda_prepare_bar(&fpci_dev, base, base + size, size, TRUE));
+    assert(fpci_cfg_writes == 0);
+    fpci_cfg[0x54 / 4] = 3u;
+    assert(!radeon_hda_prepare_bar(&fpci_dev, base, base, size, TRUE));
+    assert(fpci_cfg_writes == 0);
+    fpci_cfg[0x54 / 4] = 0u;
+    fpci_cfg[0x14 / 4] = 1u;
+    assert(!radeon_hda_prepare_bar(&fpci_dev, base, base, size, TRUE));
+    assert(fpci_cfg_writes == 0);
+    fpci_cfg[0x14 / 4] = 0xffffffffu;
+    assert(radeon_hda_prepare_bar(&fpci_dev, base, base, size, TRUE));
+    assert(fpci_cfg_writes == 3 && fpci_cfg[0x14 / 4] == 0 && fpci_rw(4) == 0x0406u);
+    assert(radeon_hda_prepare_bar(&fpci_dev, base, base, size, FALSE));
+    assert(fpci_cfg_writes == 3); /* idempotent, no writes on valid BAR */
+    fpci_cfg[0x14 / 4] = 0xffffffffu;
+    fpci_bars[0].Size = size * 2u;
+    assert(!radeon_hda_prepare_bar(&fpci_dev, base, base, size, TRUE));
+    assert((fpci_rw(4) & 6u) == 0); /* no unsafe decode on failed repair */
+    fpci_setup(TRUE, FALSE);
+    struct RadeonState rs = {0};
+    rs.chip = CHIP_PITCAIRN;
+    rs.pci_locked = TRUE;
+    radeon_hda_snapshot(&rs, &fpci_dev, base, base, size, TRUE);
+    assert(fpci_locks == 1 && fpci_cfg_writes == 0);
+    puts("PASS: SI audio golden bits, endpoint/DTO policy, HDA capability checks, BAR repair/refusal and lock refusal");
 }
 
 static APTR fake_alloc(uint32 size, ...) { return calloc(1, size); }
@@ -179,6 +238,7 @@ static void make_atom_rom(uint8 *rom, uint32 size)
 
 int main(void)
 {
+    test_si_audio();
     {
         uint32 pkt[5]={0};
         assert(radeon_ni_mem_write_pair(pkt,0xf842100000ULL,0x12345678,0x11223344));

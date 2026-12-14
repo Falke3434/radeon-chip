@@ -27,6 +27,7 @@
  * (about 10 MB/s for the CPU) and needs no HDP invalidate.
  */
 #include "rchip/rchip.h"
+#include "radeon/radeon_gart_layout.h"
 #include "radeon/radeon_cayman_blend.h"
 #include "radeon/radeon_cayman_tiling.h"
 #include "radeon/radeon_ni_pm4.h"
@@ -240,6 +241,7 @@ void rchip_gart_init(struct RChip *rc)
     uint64 start = 0;
 
     BOOL ni = rs->chip==CHIP_CAYMAN;
+    if (rc->gart || rc->gart_quarantined) return;
     rc->gart = FALSE; rc->ni_rm_ready=FALSE; rc->ni_gart_comp_ready=FALSE;
     if ((!rc->gfx2d && !(ni && rc->gfx && radeon_cayman_cp_idle(rs))) || !rc->res_off)
         return;
@@ -267,8 +269,9 @@ void rchip_gart_init(struct RChip *rc)
     IExec->GetDMAList(rc->gart_ram, 8192, 0, e);
     uint32 p0 = (uint32)e[0].PhysicalAddress;
     uint32 p1 = n == 1 ? p0 + 4096 : (uint32)e[1].PhysicalAddress;
-    if ((p0 & 0xFFF) || (p1 & 0xFFF) || (n == 1 && e[0].BlockLength < 8192) ||
-        (ni && n!=1 && (n!=2 || e[0].BlockLength!=4096 || e[1].BlockLength!=4096))) {
+    if ((p0 & 0xFFF) || (p1 & 0xFFF) ||
+        (n==1 && (e[0].BlockLength!=8192 || p0>0xffffe000u)) ||
+        (n!=1 && (n!=2 || e[0].BlockLength!=4096 || e[1].BlockLength!=4096))) {
         DCHIP("gart: fence page not page aligned in physical memory (0x%08lx) -- GART stays off",
               (unsigned long)p0);
         IExec->EndDMA(rc->gart_ram, 8192, 0);
@@ -307,7 +310,11 @@ void rchip_gart_init(struct RChip *rc)
             DCHIP("cayman: GART test did not drain; mapped pages retained until reset, RM disabled");
             rc->gfx=FALSE; return;
         }
-        if (!ni) radeon_si_gfx_sync(rs);
+        if (!ni && !radeon_si_gfx_sync(rs)) {
+            rc->gart_quarantined=TRUE;
+            DCHIP("gart: test did not drain; DMA pages retained until reset, GART/RM disabled");
+            return;
+        }
         radeon_si_gart_disable(rs);
         IExec->EndDMA(rc->gart_ram, 8192, 0);
         DCHIP("gart: self-test failed -- GART off again, drawing as before");
@@ -371,13 +378,12 @@ BOOL rchip_gart_map(struct RChip *rc, const void *addr, uint32 len, BOOL gpu_rea
     uint32 v = a;
     /* Verify every segment before publishing PTEs; a mid-page discontinuity
      * cannot be represented in a 4-KiB GPU page table. */
-    if(rc->rs.chip==CHIP_CAYMAN) for (uint32 i=0;i<n;i++) {
+    for (uint32 i=0;i<n;i++) {
         uint32 p=(uint32)rc->gart_list[i].PhysicalAddress,l=rc->gart_list[i].BlockLength;
-        if (!l || l>len-(v-a) || ((p^v)&0xfffu) || l-1>0xffffffffu-p ||
-            (i+1<n && ((v+l)&0xfffu))) { IExec->EndDMA(addr,len,flags); return FALSE; }
+        if (!radeon_gart_segment_valid(v,p,l,len-(v-a),i+1==n)) { IExec->EndDMA(addr,len,flags); return FALSE; }
         v+=l;
     }
-    if(rc->rs.chip==CHIP_CAYMAN && v-a!=len) { IExec->EndDMA(addr,len,flags); return FALSE; }
+    if(v-a!=len) { IExec->EndDMA(addr,len,flags); return FALSE; }
     v=a;
     for (uint32 i = 0; i < n; i++) {
         uint32 p = (uint32)rc->gart_list[i].PhysicalAddress, l = rc->gart_list[i].BlockLength;

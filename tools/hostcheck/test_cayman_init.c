@@ -191,13 +191,17 @@ int main(void)
     assert(mock_regs[DMIF_ADDR_CONFIG/4]==0x10011013);
     assert(mock_regs[DMA_TILING_CONFIG/4]==0x12011013 && mock_regs[(DMA_TILING_CONFIG+DMA1_REGISTER_OFFSET)/4]==0x12011013);
     assert(rs.cayman_tiling_valid && rs.cayman_tile_config==0x1123 && rs.cayman_backend_map==0x76543210u);
+    assert(rs.cayman_topo_valid && rs.cayman_topo_gb==0x12011013u && rs.cayman_topo_ram==0x252u);
+    assert(rs.cayman_topo_simd[0]==0xfffu && rs.cayman_topo_simd[1]==0xfffu);
+    assert(rs.cayman_topo_rb[0]==15 && rs.cayman_topo_rb[1]==15);
     reset(); mock_se_disable[0]=1; mock_se_disable[1]=2;
     assert(radeon_cayman_gpu_init(&rs)==0 && rs.cayman_active_simds==22);
+    assert(rs.cayman_topo_valid && rs.cayman_topo_simd[0]==0xffeu && rs.cayman_topo_simd[1]==0xffdu);
     reset(); fail_reg=GB_ADDR_CONFIG;
-    assert(radeon_cayman_gpu_init(&rs)==-1 && !rs.cayman_tiling_valid);
+    assert(radeon_cayman_gpu_init(&rs)==-1 && !rs.cayman_tiling_valid && !rs.cayman_topo_valid);
     assert(mock_regs[HDP_ADDR_CONFIG/4]==0 && mock_regs[DMIF_ADDR_CONFIG/4]==0 && mock_regs[DMA_TILING_CONFIG/4]==0);
     reset(); mock_regs[0x6e70/4]=1;
-    assert(radeon_cayman_gpu_init(&rs)==0 && !rs.cayman_tiling_valid && writes==0);
+    assert(radeon_cayman_gpu_init(&rs)==0 && !rs.cayman_tiling_valid && !rs.cayman_topo_valid && writes==0);
     reset(); rs.shared=TRUE;
     assert(radeon_cayman_gpu_init(&rs)==-1 && writes==0); rs.shared=FALSE;
     /* Real embedded SMC image, not a synthetic successful header. */

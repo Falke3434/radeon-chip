@@ -17,6 +17,7 @@
  * firmware (or the previous driver) had it.
  */
 #include "radeon/radeon_hw.h"
+#include "radeon/radeon_gart_layout.h"
 
 #define MC_VM_SYSTEM_APERTURE_LOW_ADDR      0x2034
 #define MC_VM_SYSTEM_APERTURE_HIGH_ADDR     0x2038
@@ -129,11 +130,15 @@ BOOL radeon_si_gart_enable(const struct RadeonState *rs, volatile uint32 *table_
     uint32 fb = rad_rreg32(rs, 0x2024);               /* MC_VM_FB_LOCATION */
     uint64 vram_start = (uint64)(fb & 0xFFFF) << 24;
     uint64 vram_end   = ((uint64)(fb >> 16) << 24) | 0xFFFFFF;
-    /* GART behind VRAM in the 40-bit MC space, 4 MB aligned */
-    uint64 start = (vram_end + 1 + 0x3FFFFF) & ~0x3FFFFFULL;
-    uint64 end   = start + (uint64)pages * 4096 - 1;
-    if (end >> 40 || vram_end <= vram_start)
+    uint64 start;
+    uint64 span=(uint64)pages*4096u;
+    uint64 table_bytes=(uint64)pages*8u;
+    if (fb==0xffffffffu || !radeon_gart_choose(vram_start,vram_end+1,pages,
+                                               rs->chip!=CHIP_CAYMAN,&start) ||
+        table_gpu<vram_start || table_gpu>vram_end || table_bytes>vram_end-table_gpu+1 ||
+        dummy_gpu<vram_start || dummy_gpu>vram_end || 4096u>vram_end-dummy_gpu+1)
         return FALSE;
+    uint64 end=start+span-1;
 
     if (rs->chip == CHIP_CAYMAN && ((rad_rreg32(rs, VM_CONTEXT0_CNTL) | rad_rreg32(rs, VM_CONTEXT1_CNTL)) & 1)) return FALSE;
     for (int i = 0; i < 16; i++)
@@ -144,7 +149,7 @@ BOOL radeon_si_gart_enable(const struct RadeonState *rs, volatile uint32 *table_
     G.start = start;
     G.dummy = dummy_gpu;
     for (uint32 i = 0; i < pages; i++)
-        put_pte(i, dummy_gpu, rs->chip != CHIP_CAYMAN);
+        put_pte(i, dummy_gpu, FALSE); /* dummy is local VRAM, not a system-bus page */
     G.on = TRUE;
 
     G.table_gpu = table_gpu;
@@ -191,7 +196,7 @@ void radeon_si_gart_map(uint32 i, uint64 bus)
 void radeon_si_gart_unmap(uint32 i)
 {
     if (G.on && i < G.pages)
-        put_pte(i, G.dummy, !G.cayman);
+        put_pte(i, G.dummy, FALSE);
 }
 
 /* Quiesce at start: a GART that an earlier run of radeon.chip left on is

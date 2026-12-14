@@ -1,4 +1,4 @@
-radeon.chip 0.64 - freier Picasso96-Treiber fuer AmigaOS 4.1 PPC
+radeon.chip 0.65 - freier Picasso96-Treiber fuer AmigaOS 4.1 PPC
 ================================================================
 Experimentelle Version. Nutzung auf eigene Gefahr. Alle Erweiterungen
 seit 0.63 sind in diesem Release zusammengefasst. Siehe CHANGELOG.md
@@ -66,7 +66,7 @@ und RadeonInfo / radeon_probe nach dist/. Optional: atom NI/SI/CIK/ALL
     make -f Makefile.radeon chip-si
     make -f Makefile.radeon chip-cik
     make -f Makefile.radeon chip GPU=ALL
-Ausgabe unter build/radeon/. Nur passende Dateien aus 0.64 verwenden.
+Ausgabe unter build/radeon/. Nur passende Dateien aus 0.65 verwenden.
 RadeonInfo und radeon_probe sind universell fuer alle Module.
 
 4. Energieverwaltung und Diagnose
@@ -78,6 +78,13 @@ Cayman: alle drei Taktstufen waehrend Entwicklung beobachtet. Live-PWM,
 RPM, exakte GPU-Auslastung und thermische Drosselung nicht verifiziert.
 VBIOS-Luefterkurve ist nominal. HDMI-Konfiguration ist Displayseite,
 kein AHI-/HDA-Wiedergabetreiber. Cayman IRQ standardmaessig Polling.
+
+Mesa-Schalter (SI, einmal nach dem Start gelesen):
+    SetEnv SAVE radeon.chip/defer_2d off   2D-Zustand nach jedem Mesa-
+                                           Puffer wiederherstellen
+    SetEnv SAVE radeon.chip/rm_vram3 off   kein Mesa-Puffer im CPU-
+                                           sichtbaren VRAM (Heap 3)
+    SetEnv SAVE radeon.chip/rm_vram off    kein Mesa-Puffer im VRAM
 
 5. Fehlerberichte
 ------------------

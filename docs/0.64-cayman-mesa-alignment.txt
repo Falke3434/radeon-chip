@@ -1,0 +1,30 @@
+Radeon 0.64 -- Cayman native Mesa bitmap alignment
+=================================================
+Reference: serial(20261208-133535).log, Mesa r600 0.57.
+Topology query passes; RM context and screen creation succeed. Native
+bitmap import succeeds at GPU F8:02346600 and F8:02392600. Several later
+imports fail with alignment 512, CPU aperture bases 93086900, 92E81B00,
+933C7D00, 924CDB00 and 93B21F00. The aperture starts at CPU 90000000,
+GPU F8:00000000. Thus each failed example maps to a GPU VA ending in
+an odd multiple of 256 (VA & 0x1ff = 0x100). Both reported pitches and
+formats match. Mesa rm_bo_adopt_track requires range_ok(a,size,align).
+
+Before: rchip_AllocCardMem rounds allocation sizes to 256 bytes. P96
+can legitimately place a bitmap at a 256-byte but not 512-byte boundary.
+After: rchip_mem_init and rchip_AllocCardMem use 512 on Cayman, including
+heap and split sizes; the GPU aperture base must satisfy this alignment.
+Other GPU families retain 256. TrackBitMap ABI, pitch, GART, fence and
+2D/3D command generation are unchanged. Extra padding is at most 256
+bytes per ordinary allocation relative to the old 256-byte rounding.
+The allocator aligns block starts, not arbitrary interior pointers.
+Mesa's strict import guard is retained; no address rounding in Mesa.
+
+Host verification: make -f Makefile.radeon hostcheck-test ATOM=1 passed.
+The new test compiles the actual card allocator against a minimal test
+shim; it verifies allocation, fragmentation, coalescing, exhaustion,
+GPU address alignment, failed fence retention and unchanged SI alignment.
+Native SDK build and hardware tests are not performed here.
+This fix addresses the proven alignment mismatch, not all rendering
+errors. The log separately shows a rejected GL 3.3 core context and a
+successful 3.0 compatibility context. No successful direct presentation
+is logged yet. No changes to Mesa 0.57 are included.

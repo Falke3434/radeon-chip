@@ -319,7 +319,7 @@ static void gfx_lost(struct RChip *rc)
  * CPU access to card memory (WaitBlitter, the CPU fallbacks, FreeCardMem). */
 BOOL rchip_accel_idle_checked_locked(struct RChip *rc)
 {
-    if(!rc || rc->dma_fault || rc->ni_gpu_fault) return FALSE;
+    if(!rc || rc->dma_fault || rc->ni_gpu_fault || rc->gart_quarantined) return FALSE;
     /* ring_pending is not necessarily reflected in ring_busy yet. */
     if(rc->accel && (rc->ring_pending || rc->ring_busy) && !ring_kick_wait(rc)) return FALSE;
     if(rc->rs.chip==CHIP_CAYMAN && rc->gfx) {
@@ -1094,8 +1094,8 @@ static void rchip_BlitRect(struct BoardInfo *bi, struct RenderInfoChip *ri,
 static BOOL gart_copy(struct RChip *rc, struct RenderInfoChip *s, struct RenderInfoChip *d,
                       WORD x, WORD y, WORD dx, WORD dy, UWORD w, UWORD h, UWORD bpp)
 {
-    uint32 soff, doff;
-    if (!rc->gart || !rc->gfx2d || x < 0 || y < 0 || dx < 0 || dy < 0 || bpp == 3 || !bpp)
+    uint32 soff=0, doff=0;
+    if (!rc->gart || rc->gart_quarantined || !rc->gfx2d || x < 0 || y < 0 || dx < 0 || dy < 0 || bpp == 3 || !bpp)
         return FALSE;
     BOOL s_vram = rchip_mem_offset(rc, s->Memory, &soff);
     BOOL d_vram = rchip_mem_offset(rc, d->Memory, &doff);
@@ -1127,10 +1127,19 @@ static BOOL gart_copy(struct RChip *rc, struct RenderInfoChip *s, struct RenderI
              (d_vram && !((uint32)dg & 0xFF) &&
               radeon_si_gfx_copy(&rc->rs, sg, s->BytesPerRow, dg, d->BytesPerRow, bpp,
                                  (uint32)x, 0, (uint32)dx, 0, w, h, 0xCC));
-        ok = ok && radeon_si_gfx_sync(&rc->rs);
     }
-    if (md && !d_vram) rchip_gart_unmap(rc, da, dlen, FALSE);
-    if (ms && !s_vram) rchip_gart_unmap(rc, sa, slen, TRUE);
+    if ((md && !d_vram) || (ms && !s_vram)) {
+        BOOL drained = radeon_si_gfx_sync(&rc->rs);
+        ok = ok && drained;
+        if (drained) {
+            rchip_gart_finish(rc);
+            if (md && !d_vram) rchip_gart_unmap(rc, da, dlen, FALSE);
+            if (ms && !s_vram) rchip_gart_unmap(rc, sa, slen, TRUE);
+        } else {
+            rc->gart_quarantined=TRUE;
+            DCHIP("gart: copy completion uncertain; DMA pages retained");
+        }
+    }
     rc->gart_calls++;
     if (!ok) rc->gart_fails++;
     if (rc->accel_mutex) rc->IExec->MutexRelease(rc->accel_mutex);
@@ -1732,6 +1741,12 @@ void rchip_accel_stats(struct RChip *rc, BOOL force)
                       "compute fills/copies %lu",
                       (unsigned long)g.barrier_emit, (unsigned long)g.barrier_skip,
                       (unsigned long)g.cs_ops);
+                if (g.client_ibs || g.restores)
+                    DCHIP("step 3b mesa.library command buffers %lu, 2D state restores %lu "
+                          "(largest %lu dwords%s)",
+                          (unsigned long)g.client_ibs, (unsigned long)g.restores,
+                          (unsigned long)g.restore_max_dw,
+                          g.restore_overrun ? ", MORE THAN RESERVED" : "");
                 DCHIP("step 4 fence: %lu (one per %lu draws); doorbell: %lu (one per %lu draws); "
                       "started by full ring %lu, by the trailing flush %lu",
                       (unsigned long)g.fences, per_n(g.ops, g.fences),
@@ -2218,9 +2233,18 @@ static ULONG comp_vertices(struct RChip *rc, ULONG op, const struct TagItem *tag
         }
     }
     if (ram) {
-        ok = ok && radeon_si_gfx_sync(&rc->rs);
-        if (md && !d_vram) rchip_gart_unmap(rc, dst->RenderInfo.Memory, d_len, FALSE);
-        if (ms && !s_vram) rchip_gart_unmap(rc, src->RenderInfo.Memory, s_len, TRUE);
+        if ((md && !d_vram) || (ms && !s_vram)) {
+            BOOL drained = radeon_si_gfx_sync(&rc->rs);
+            ok = ok && drained;
+            if (drained) {
+                rchip_gart_finish(rc);
+                if (md && !d_vram) rchip_gart_unmap(rc, dst->RenderInfo.Memory, d_len, FALSE);
+                if (ms && !s_vram) rchip_gart_unmap(rc, src->RenderInfo.Memory, s_len, TRUE);
+            } else {
+                rc->gart_quarantined=TRUE;
+                DCHIP("gart: composite completion uncertain; DMA pages retained");
+            }
+        }
         rc->gart_calls++;
         if (!ok) rc->gart_fails++;
     } else if (ok && drawn)
@@ -3086,9 +3110,18 @@ static ULONG rchip_Composite_impl(struct BoardInfo *bi, ULONG op, APTR sbm, APTR
                 sx, sx + sw - 1, sy, sy + sh - 1, ka, kb, bil, dst_alpha);
     }
     if (ram) {
-        ok = ok && radeon_si_gfx_sync(&rc->rs);
-        if (md && !d_vram) rchip_gart_unmap(rc, dst->RenderInfo.Memory, d_len, FALSE);
-        if (ms && !s_vram) rchip_gart_unmap(rc, src->RenderInfo.Memory, s_len, TRUE);
+        if ((md && !d_vram) || (ms && !s_vram)) {
+            BOOL drained = radeon_si_gfx_sync(&rc->rs);
+            ok = ok && drained;
+            if (drained) {
+                rchip_gart_finish(rc);
+                if (md && !d_vram) rchip_gart_unmap(rc, dst->RenderInfo.Memory, d_len, FALSE);
+                if (ms && !s_vram) rchip_gart_unmap(rc, src->RenderInfo.Memory, s_len, TRUE);
+            } else {
+                rc->gart_quarantined=TRUE;
+                DCHIP("gart: composite completion uncertain; DMA pages retained");
+            }
+        }
         rc->gart_calls++;
         if (!ok) rc->gart_fails++;
     } else if (ok)
@@ -3123,11 +3156,12 @@ static ULONG rchip_Composite(struct BoardInfo *bi, ULONG op, APTR sbm, APTR dbm,
                              struct BitMapExtra *smask, struct BitMapExtra *dmask,
                              const struct TagItem *tags)
 {
-    if (g_rchip && g_rchip->resetting) return COMPERR_Generic;
+    if (g_rchip && (g_rchip->resetting || g_rchip->gart_quarantined)) return COMPERR_Generic;
     uint64 t0 = radeon_ticks();
     struct RChip *rc=g_rchip;
     BOOL solid=sbm==COMPSRC_SOLID || tag_val(tags,CT_PRIVATE2,0)==(ULONG)COMPSRC_SOLID;
     ULONG r = rchip_Composite_impl(bi, op, sbm, dbm, src, dst, smask, dmask, tags);
+    if(rc && rc->gart_quarantined) r=COMPERR_Generic;
     if(r==3 && rc && rc->rs.chip==CHIP_CAYMAN &&
        ((!solid && !composite_bitmap_guard(rc,src)) || !composite_bitmap_guard(rc,dst) ||
        !composite_bitmap_guard(rc,smask) || !composite_bitmap_guard(rc,dmask) ||

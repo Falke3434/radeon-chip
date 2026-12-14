@@ -329,6 +329,21 @@ static void env_main(void)
                       off ? "only in main memory (GTT), as RadeonHD.chip gives them out"
                           : "in card memory where the flags ask for it (default)");
             }
+            if (IDOS->GetVar("radeon.chip/rm_vram3", v, sizeof(v), GVF_GLOBAL_ONLY) > 0) {
+                char c0 = v[0] | 0x20, c1 = v[1] | 0x20;
+                BOOL off = c0 == '0' || c0 == 'n' || (c0 == 'o' && c1 == 'f');
+                rchip_rm_set_vram3(!off);
+                DCHIP("rm: ENV:radeon.chip/rm_vram3 = %s -- CPU-visible card memory (heap 3) %s", v,
+                      off ? "not used" : "used where the flags ask for it (default)");
+            }
+            if (IDOS->GetVar("radeon.chip/defer_2d", v, sizeof(v), GVF_GLOBAL_ONLY) > 0) {
+                char c0 = v[0] | 0x20, c1 = v[1] | 0x20;
+                BOOL off = c0 == '0' || c0 == 'n' || (c0 == 'o' && c1 == 'f');
+                rchip_rm_set_defer_2d(!off);
+                DCHIP("rm: ENV:radeon.chip/defer_2d = %s -- 2D state %s", v,
+                      off ? "restored after every mesa.library command buffer"
+                          : "restored before the next 2D operation (default)");
+            }
             break;
         }
         IDOS->Delay(100);

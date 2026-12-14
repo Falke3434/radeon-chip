@@ -24,9 +24,10 @@
 #include <proto/exec.h>
 #include "radeon/radeon_hw.h"
 #include "radeon/radeon_golden.h"
+#include "radeon/radeon_si_audio.h"
 
 static const struct radeon_golden tahiti_golden[] = {
-    { 0x05EF0, 0x00000030, 0x00000011, 0, "AZALIA_SCLK_CONTROL" },
+    { SI_AZALIA_SCLK_CONTROL, SI_AZALIA_CLOCK_MASK, SI_AZALIA_CLOCK_VALUE, 0, "AZALIA_SCLK_CONTROL" },
     { 0x09A10, 0x00010000, 0x00018208, 1, "CB_HW_CONTROL" },
     { 0x09830, 0xFFFFFFFF, 0x00000000, 1, "DB_DEBUG" },
     { 0x09834, 0xF00FFFFF, 0x00000400, 1, "DB_DEBUG2" },
@@ -66,7 +67,7 @@ static const struct radeon_golden tahiti_golden[] = {
 };
 
 static const struct radeon_golden pitcairn_golden[] = {
-    { 0x05EF0, 0x00000030, 0x00000011, 0, "AZALIA_SCLK_CONTROL" },
+    { SI_AZALIA_SCLK_CONTROL, SI_AZALIA_CLOCK_MASK, SI_AZALIA_CLOCK_VALUE, 0, "AZALIA_SCLK_CONTROL" },
     { 0x09A10, 0x00010000, 0x00018208, 1, "CB_HW_CONTROL" },
     { 0x09830, 0xFFFFFFFF, 0x00000000, 1, "DB_DEBUG" },
     { 0x09834, 0xF00FFFFF, 0x00000400, 1, "DB_DEBUG2" },
@@ -101,7 +102,7 @@ static const struct radeon_golden pitcairn_golden[] = {
 };
 
 static const struct radeon_golden verde_golden[] = {
-    { 0x05EF0, 0x00000030, 0x00000011, 0, "AZALIA_SCLK_CONTROL" },
+    { SI_AZALIA_SCLK_CONTROL, SI_AZALIA_CLOCK_MASK, SI_AZALIA_CLOCK_VALUE, 0, "AZALIA_SCLK_CONTROL" },
     { 0x09A10, 0x00010000, 0x00018208, 1, "CB_HW_CONTROL" },
     { 0x09830, 0xFFFFFFFF, 0x00000000, 1, "DB_DEBUG" },
     { 0x09834, 0xF00FFFFF, 0x00000400, 1, "DB_DEBUG2" },
@@ -138,7 +139,7 @@ static const struct radeon_golden verde_golden[] = {
 };
 
 static const struct radeon_golden oland_golden[] = {
-    { 0x05EF0, 0x00000030, 0x00000011, 0, "AZALIA_SCLK_CONTROL" },
+    { SI_AZALIA_SCLK_CONTROL, SI_AZALIA_CLOCK_MASK, SI_AZALIA_CLOCK_VALUE, 0, "AZALIA_SCLK_CONTROL" },
     { 0x09A10, 0x00010000, 0x00018208, 1, "CB_HW_CONTROL" },
     { 0x09830, 0xFFFFFFFF, 0x00000000, 1, "DB_DEBUG" },
     { 0x09834, 0xF00FFFFF, 0x00000400, 1, "DB_DEBUG2" },

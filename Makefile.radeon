@@ -58,7 +58,7 @@ GPU_FLAGS =
 else
 $(error Unknown GPU=$(GPU); use NI, SI, CIK or ALL)
 endif
-FAMILY_HEADER = include/radeon/radeon_version.h include/radeon/radeon_build_family.h include/radeon/radeon_module.h include/rchip/rchip_info.h include/radeon/radeon_telemetry.h include/radeon/radeon_dce5_route.h include/radeon/radeon_hw.h include/rchip/rchip.h
+FAMILY_HEADER = include/radeon/radeon_si_audio.h include/radeon/radeon_gart_layout.h include/radeon/radeon_version.h include/radeon/radeon_build_family.h include/radeon/radeon_module.h include/rchip/rchip_info.h include/radeon/radeon_telemetry.h include/radeon/radeon_dce5_route.h include/radeon/radeon_hw.h include/rchip/rchip.h include/rchip/rm_topology.h include/rchip/rm_topology_native.h include/rchip/rm_heaps.h include/rchip/rm_heaps_native.h include/rchip/rm_gtt_pool.h
 
 # Hardware half, shared by radeon.chip and radeon_probe
 RAD_CORE = src/radeon/radeon_mem.c \
@@ -132,6 +132,9 @@ RCHIP_DPM_SRC = third_party/radeon/dpm/si_dpm.c \
               third_party/radeon/dpm/si_smc.c \
               $(wildcard src/radeon/dpm/lx_*.c) \
               src/radeon/radeon_si_dpm_glue.c
+ifneq ($(GPU),CIK)
+RCHIP_SRC += src/radeon/radeon_fw_inflate.c
+endif
 ifeq ($(GPU),NI)
 # NI uses shared pre-GCN Linux helpers but not the SI-specific SMC/RLC/DPM.
 RCHIP_DPM_SRC := $(filter-out %/si_dpm.c %/si_smc.c %/lx_si.c %/lx_r300.c %/lx_radeon_ucode.c %/lx_radeon_uvd.c %/lx_vce_v1_0.c,$(RCHIP_DPM_SRC))
@@ -189,7 +192,7 @@ $(RCHIP_BUILD)/rchip/%.o: src/rchip/%.c $(FAMILY_HEADER) Makefile.radeon
 
 # Shared firmware labels are valid only while the original files are identical.
 # Reject mismatched replacements rather than silently loading the wrong image.
-$(RCHIP_BUILD)/radeon/radeon_si_gfx.o: src/radeon/radeon_si_gfx.c $(wildcard firmware/radeon/*.bin) $(FAMILY_HEADER) Makefile.radeon
+$(RCHIP_BUILD)/radeon/radeon_si_gfx.o: src/radeon/radeon_si_gfx.c $(wildcard firmware/radeon/*.bin) $(wildcard firmware/packed/*.deflate) include/radeon/radeon_fw_packed.h include/radeon/radeon_fw_inflate.h $(FAMILY_HEADER) Makefile.radeon
 	@mkdir -p $(dir $@)
 ifneq ($(filter $(GPU),ALL SI),)
 	@set -e; for f in pitcairn_pfp pitcairn_me oland_me hainan_me; do \
@@ -200,6 +203,10 @@ ifneq ($(filter $(GPU),ALL SI),)
 	done
 endif
 	$(CC) $(RCHIP_CFLAGS) -c $< -o $@
+
+$(RCHIP_BUILD)/radeon/radeon_fw_inflate.o: src/radeon/radeon_fw_inflate.c include/radeon/radeon_fw_inflate.h Makefile.radeon
+	@mkdir -p $(dir $@)
+	$(CC) $(RCHIP_CFLAGS) -Os -c $< -o $@
 
 $(RCHIP_BUILD)/radeon/%.o: src/radeon/%.c $(FAMILY_HEADER) Makefile.radeon
 	@mkdir -p $(dir $@)
@@ -221,7 +228,7 @@ $(RCHIP_BUILD)/atom.o: $(ATOM_SRC) $(FAMILY_HEADER) Makefile.radeon
 	@mkdir -p $(dir $@)
 	$(CC) $(RCHIP_CFLAGS) -include radeon/radeon_kpi.h -c $< -o $@
 
-.PHONY: all chip chip-families chip-ni chip-si chip-cik info hostcheck hostcheck-test hostcheck-families chip-dpm-sources clean help
+.PHONY: all chip chip-families chip-ni chip-si chip-cik info hostcheck hostcheck-test hostcheck-firmware hostcheck-families chip-dpm-sources clean help
 
 # RadeonInfo: reads the "radeon.chip.info" block and a few registers
 INFO_SRC = src/tools/radeon_info_gui.c
@@ -263,6 +270,8 @@ hostcheck:
 	@set -e; for f in $(RAD_SRC) $(TOOL_SRC); do \
 	    echo "hostcheck $$f"; $(HOSTCC) -fsyntax-only $(HC_FLAGS) $$f; \
 	done
+	@echo "hostcheck rchip_audio.c (minimal host RChip shim)"
+	@$(HOSTCC) -fsyntax-only -Itools/hostcheck/audio-shim $(HC_FLAGS) src/rchip/rchip_audio.c
 	@echo "hostcheck radeon_kpi.h"
 	@echo '#include "radeon/radeon_kpi.h"' | $(HOSTCC) -fsyntax-only $(HC_FLAGS) -x c -
 ifeq ($(ATOM),1)
@@ -288,12 +297,31 @@ endif
 	$(TEST_RUN) $(BUILD)/host/test_probe_logic
 	$(HOSTCC) $(HC_FLAGS) -I./third_party/radeon tools/hostcheck/test_cayman_init.c -o $(BUILD)/host/test_cayman_init
 	$(TEST_RUN) $(BUILD)/host/test_cayman_init
+	$(HOSTCC) $(HC_FLAGS) tools/hostcheck/test_rm_topology.c -o $(BUILD)/host/test_rm_topology
+	$(TEST_RUN) $(BUILD)/host/test_rm_topology
+	$(HOSTCC) $(HC_FLAGS) tools/hostcheck/test_rm_heaps.c -o $(BUILD)/host/test_rm_heaps
+	$(TEST_RUN) $(BUILD)/host/test_rm_heaps
+	$(HOSTCC) $(HC_FLAGS) tools/hostcheck/test_rm_gtt_pool.c -o $(BUILD)/host/test_rm_gtt_pool
+	$(TEST_RUN) $(BUILD)/host/test_rm_gtt_pool
+	$(HOSTCC) -std=gnu99 -Wall -Wextra -Werror -Itools/hostcheck/mem-shim src/rchip/rchip_mem.c tools/hostcheck/test_card_mem_alignment.c -o $(BUILD)/host/test_card_mem_alignment
+	$(TEST_RUN) $(BUILD)/host/test_card_mem_alignment
+	$(HOSTCC) $(HC_FLAGS) -no-pie src/radeon/radeon_si_gart.c tools/hostcheck/test_gart_layout.c -o $(BUILD)/host/test_gart_layout
+	$(TEST_RUN) $(BUILD)/host/test_gart_layout
+	$(HOSTCC) -std=gnu99 -Wall -Wextra -Werror -Iinclude tools/hostcheck/test_rm_perf_policy.c -o $(BUILD)/host/test_rm_perf_policy
+	$(TEST_RUN) $(BUILD)/host/test_rm_perf_policy
+	$(HOSTCC) -std=gnu99 -Wall -Wextra -Werror -Iinclude tools/hostcheck/test_rm_defer_2d.c -o $(BUILD)/host/test_rm_defer_2d
+	$(TEST_RUN) $(BUILD)/host/test_rm_defer_2d
 
 # CI helpers: source list is the actual chip build selection, not a second list.
 chip-dpm-sources:
 	@echo $(RCHIP_DPM_SRC)
 
+hostcheck-firmware:
+	python3 tools/pack_firmware.py --check
+	HOSTCC="$(HOSTCC)" python3 tools/hostcheck/test_fw_inflate.py
+
 hostcheck-families:
+	python3 tools/pack_firmware.py --check
 	HOSTCC="$(HOSTCC)" sh tools/hostcheck/test_family_build.sh
 	@set -e; mkdir -p $(BUILD)/host; for gpu in NI SI CIK; do \
 	    $(HOSTCC) $(filter-out -DRADEON_HAVE_ATOM -I./third_party/atom/shim,$(HC_FLAGS)) -DRADEON_BUILD_$$gpu $(RAD_SRC) tools/hostcheck/test_probe_logic.c -o $(BUILD)/host/test_family_$$gpu; \
